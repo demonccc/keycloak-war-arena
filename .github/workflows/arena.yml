@@ -1,27 +1,19 @@
 name: Keycloak War Arena
 on:
-  pull_request:
   push:
-    branches: [main]
+    branches: ['**']
+  pull_request:
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
-      image:
-        description: Registry image override (empty uses arena.yaml)
-        type: string
-      source_ref:
-        description: Optional Git ref from the public source repository (build instead of pulling)
-        type: string
-      source_repository:
-        description: Source repository for source_ref
-        default: keycloak/keycloak
-        type: string
-      cases:
-        description: Optional CVE selection (all, one ID, or comma-separated IDs)
+      cves:
+        description: Optional CVE ID, comma-separated IDs, or all (default uses arena.yaml)
         type: string
 permissions:
   contents: read
 jobs:
-  arena:
+  evidence:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 110
     steps:
@@ -31,59 +23,32 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install runner dependencies
+      - name: Record requested configuration
+        run: mkdir -p reports && cp arena.yaml reports/requested.yaml
+      - name: Install pytest and report plugins
         run: python -m pip install -r requirements.txt
-      - name: Prepare run configuration
+      - name: Resolve configured Keycloak variants
         env:
-          IMAGE: ${{ inputs.image }}
-          CASES: ${{ inputs.cases }}
-          SOURCE_REF: ${{ inputs.source_ref }}
-        run: |
-          python - <<'PY'
-          import os
-          import yaml
-          from pathlib import Path
-          cfg = yaml.safe_load(Path("arena.yaml").read_text())
-          if os.environ["SOURCE_REF"] and os.environ["IMAGE"]:
-              raise SystemExit("Choose either image or source_ref")
-          if os.environ["SOURCE_REF"]:
-              cfg["variants"] = {"candidate": {"source": ".arena-source", "build": True}}
-          elif os.environ["IMAGE"]:
-              cfg["variants"] = {"candidate": {"image": os.environ["IMAGE"]}}
-          if os.environ["CASES"]:
-              cases = [case.strip() for case in os.environ["CASES"].split(",")]
-              cfg["cves"] = cases[0] if len(cases) == 1 else cases
-          Path("arena-ci.yaml").write_text(yaml.safe_dump(cfg))
-          PY
-      - name: Check out source for compilation
-        if: inputs.image == ''
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.source_repository || 'keycloak/keycloak' }}
-          ref: ${{ inputs.source_ref || '26.6.4' }}
-          path: .arena-source
-          persist-credentials: false
-      - name: Execute CVE evidence with pytest
+          ARENA_CVES: ${{ inputs.cves }}
+        run: python ci/prepare.py
+      - name: Run selected CVE suites
         env:
           ARENA_RECORDS: reports/records.json
         run: |
-          mkdir -p reports
           rc=0
-          python -m pytest cves --arena-config arena-ci.yaml --alluredir reports/allure-results --junitxml reports/junit.xml || rc=$?
+          python -m pytest cves --arena-config=reports/config.yaml --alluredir=reports/allure-results --junitxml=reports/junit.xml || rc=$?
           if [ "$rc" -gt 1 ]; then exit "$rc"; fi
-      - name: Classify results and publish summary
+      - name: Summarize verdicts per variant and CVE
         if: always()
         run: python ci/report.py
-      - name: Generate self-contained Allure HTML
-        if: always()
+      - name: Render standalone HTML
+        if: always() && hashFiles('reports/allure-results/*-result.json') != ''
         run: npx --yes --package=allure-commandline@2.34.1 allure generate --single-file reports/allure-results -o reports/html --clean
-      - name: Upload evidence and report
+      - name: Upload report and individual test evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: arena-${{ github.run_id }}-attempt-${{ github.run_attempt }}
-          path: |
-            reports/
-            arena-ci.yaml
+          path: reports/
           if-no-files-found: error
           retention-days: 30

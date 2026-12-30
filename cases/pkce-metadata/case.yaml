@@ -1,3 +1,0 @@
-title: OIDC discovery advertises PKCE S256
-path: /realms/master/.well-known/openid-configuration
-method: S256

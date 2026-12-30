@@ -10,7 +10,24 @@ import allure
 import pytest
 import yaml
 
-from arena import ROOT, wait_ready
+import time
+from urllib.error import URLError
+from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parent
+
+
+def wait_ready(base):
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        try:
+            with urlopen(base + "/realms/master/.well-known/openid-configuration", timeout=3) as response:
+                if json.load(response).get("issuer") == base + "/realms/master":
+                    return
+        except (URLError, OSError, ValueError):
+            pass
+        time.sleep(2)
+    raise RuntimeError("Keycloak discovery did not become ready within 180 seconds")
 
 
 def pytest_addoption(parser):

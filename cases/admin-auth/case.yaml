@@ -1,3 +1,0 @@
-title: Anonymous access to realm administration is rejected
-path: /admin/realms/master
-expected_status: 401

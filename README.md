@@ -1,45 +1,27 @@
 # Keycloak War Arena
 
-Select CVEs in YAML, execute their evidence checks with pytest, and open one Allure report with a verdict per variant/CVE and a result per test. Reports describe the configured checks. Passing source-identity evidence alone does not certify exploit resistance or the safety of a deployment.
+GitHub Actions runs pytest on each branch push and on pull requests from forks. Open **Actions → Keycloak War Arena → run → Artifacts** and download **arena-RUN_ID-attempt-N**. Extract the ZIP and open **html/index.html**. In **Suites**, select the variant and CVE to inspect each test. The run summary and the artifact's **summary.md** also list each verdict and its reason. The artifact includes JUnit XML, raw Allure results, test records, and the requested and resolved configurations. Retention is 30 days.
 
-## Run
+## Configure a run
 
-Requires Python 3.10+, Bash, and Docker Compose v2 for image checks. From the root:
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-git clone --depth 1 --branch 26.6.4 https://github.com/keycloak/keycloak .arena-source
-./run.sh arena.yaml
-```
-
-The local launcher prints a fresh report directory, runs pytest and summarizes the results. It preserves a failing exit on test assertions for local development. To render local HTML, use Allure CLI 2.34.1: `allure generate --single-file <run-dir>/allure-results -o <run-dir>/html`.
-
-## Selection and comparison
+Edit **arena.yaml** on the Arena branch. Select all CVEs with `cves: all`, a single ID with `cves: CVE-2026-18963`, or a list. Each suite runs once per variant. Use any public registry image. Source evidence requires a matching GitHub repository and ref. For runtime tests against your fork, replace the image with `build: true` and supply its repository and ref. Example:
 
 ```yaml
-cves: [CVE-2026-18963, CVE-2026-54291]  # or all, or one CVE string
+cves: [CVE-2026-18963, CVE-2026-54291]
 variants:
-  base:
-    source: .arena-source
-    image: quay.io/keycloak/keycloak:26.6.4
   candidate:
-    source: ../my-keycloak
+    repository: demonccc/keycloak
+    ref: your-backport-branch
     build: true
 ```
 
-Each selected CVE runs against each named variant. Paths are relative to the YAML. A source-only variant needs just a checkout; an image-only variant needs just a Docker reference. If both are supplied, match their revisions yourself. Missing evidence is inconclusive. An explicitly configured missing checkout is a setup error. For reproducibility, pin source commits and image digests. Only the runtime fixture starts Compose. It uses a private PostgreSQL volume and random loopback port per project; source builds use the existing multi-stage JDK 21 Dockerfile.
+The workflow records the resolved source commit. Pytest starts the Compose project only for tests that request the runtime fixture. Image-only and source-only configurations are also supported. A missing type of evidence yields INCONCLUSIVE. Once the workflow is on the default branch, **Run workflow** also allows a CVE selection override.
 
-## Cases
+## Tests and verdicts
 
-- **CVE-2026-18963**: two source-identity checks for the 26.6.4 reset backport. Each compares a complete production file with the unchanged Community version and the reference adaptation of [the upstream correction](https://github.com/keycloak/keycloak/commit/dc2d4e524b4dae85aedc87ca28b9e4fa567d56c1). Unknown hashes are inconclusive, including equivalent implementations. Scope is fingerprint evidence, not a functional regression.
-- **CVE-2026-54291**: checks packaged pgJDBC JAR filenames in the running upstream distribution against the [pgJDBC advisory](https://jdbc.postgresql.org/security/). Upstream versions 42.7.4–42.7.11 fail; other 42.7.x releases pass. Unrecognized packaging requires review. This checks component inventory, not connection behavior.
+Place pytest tests and their evidence files under **cves/CVE-ID/**. Use `checkout` or `runtime` fixtures and add pytest plugins in **requirements.txt** as needed.
 
-Add a folder under `cves/<CVE-ID>/` with one or more pytest tests. Use `checkout` for local source or `runtime` for a running image. Give each assertion a diagnostic containing expected and observed evidence. Use `pytest.skip(reason)` when evidence cannot be evaluated. Use assertion failures only for findings; setup/tooling failures should raise ordinary exceptions. Add pytest plugins to requirements when a particular suite needs them. The original generic HTTP checks remain under `cases/` as examples, outside CVE scoring.
+- CVE-2026-18963 checks two source components independently against the changed hunks of the reference correction. Unrelated edits elsewhere in a file do not affect the check. Divergent context or an alternative implementation requires review. A pass confirms the source change only.
+- CVE-2026-54291 inventories the upstream pgJDBC JAR packaged in the running distribution and checks the affected dependency range. Unrecognized builds require review.
 
-## Reports and CI
-
-The workflow runs on PRs, pushes to main and manual dispatch. By default it checks out the published Community 26.6.4 source alongside its image. Dispatch can select CVEs, a different image, or a public source repo/ref to build. The artifact contains the effective YAML, JUnit XML, raw Allure results, per-test records, Markdown summary and standalone HTML. Open `reports/html/index.html` (or `html/index.html` inside the reports directory) and select **Suites → variant → CVE and verdict → test**. Attachments and assertion messages explain the evidence.
-
-A CVE passes only if all its checks pass. Any execution error or unexecuted item takes precedence; otherwise an assertion failure yields FAIL and any skipped evidence yields INCONCLUSIVE. The Actions run can succeed with findings. Missing results, collection/setup/cleanup errors and report publication failures fail the job. Always-upload steps preserve available evidence.
+All checks passing yields PASS. An assertion finding yields FAIL. A skipped check yields INCONCLUSIVE unless another check failed. Infrastructure errors and unfinished tests take priority. Findings remain visible in a completed run. Infrastructure and reporting failures mark the job failed and the upload step preserves available diagnostics.

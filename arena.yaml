@@ -1,11 +1,6 @@
 cves: all
-# cves: CVE-2026-18963
-# cves: [CVE-2026-18963, CVE-2026-54291]
 variants:
-  base:
+  community:
     image: quay.io/keycloak/keycloak:26.6.4
-    # Optional matching checkout for source evidence:
-    source: .arena-source
-  # candidate:
-  #   source: ../keycloak
-  #   build: true
+    repository: keycloak/keycloak
+    ref: 26.6.4
