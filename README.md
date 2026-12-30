@@ -21,7 +21,7 @@ The workflow records the resolved source commit. Pytest starts the Compose proje
 
 Place pytest tests and their evidence files under **cves/CVE-ID/**. Use `checkout` or `runtime` fixtures and add pytest plugins in **requirements.txt** as needed.
 
-- CVE-2026-18963 checks two source components independently against the changed hunks of the reference correction. Unrelated edits elsewhere in a file do not affect the check. Divergent context or an alternative implementation requires review. A pass confirms the source change only.
+- CVE-2026-18963 is pending a functional regression check. It is reported as INCONCLUSIVE until coverage exists.
 - CVE-2026-54291 inventories the upstream pgJDBC JAR packaged in the running distribution and checks the affected dependency range. Unrecognized builds require review.
 
 All checks passing yields PASS. An assertion finding yields FAIL. A skipped check yields INCONCLUSIVE unless another check failed. Infrastructure errors and unfinished tests take priority. Findings remain visible in a completed run. Infrastructure and reporting failures mark the job failed and the upload step preserves available diagnostics.
