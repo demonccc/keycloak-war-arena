@@ -1,0 +1,9 @@
+keycloak:
+  mode: image
+  image: quay.io/keycloak/keycloak:26.6.4
+  # For a local checkout (relative to this YAML):
+  # mode: source
+  # source: ../keycloak
+tests: all
+# tests: admin-auth
+# tests: [jwks-public, pkce-metadata]
