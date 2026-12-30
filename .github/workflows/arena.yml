@@ -16,7 +16,7 @@ on:
         default: keycloak/keycloak
         type: string
       cases:
-        description: Optional case selection (all, one ID, or comma-separated IDs)
+        description: Optional CVE selection (all, one ID, or comma-separated IDs)
         type: string
 permissions:
   contents: read
@@ -47,28 +47,37 @@ jobs:
           if os.environ["SOURCE_REF"] and os.environ["IMAGE"]:
               raise SystemExit("Choose either image or source_ref")
           if os.environ["SOURCE_REF"]:
-              cfg["keycloak"] = {"mode": "source", "source": ".arena-source"}
+              cfg["variants"] = {"candidate": {"source": ".arena-source", "build": True}}
           elif os.environ["IMAGE"]:
-              cfg["keycloak"] = {"mode": "image", "image": os.environ["IMAGE"]}
+              cfg["variants"] = {"candidate": {"image": os.environ["IMAGE"]}}
           if os.environ["CASES"]:
               cases = [case.strip() for case in os.environ["CASES"].split(",")]
-              cfg["tests"] = cases[0] if len(cases) == 1 else cases
+              cfg["cves"] = cases[0] if len(cases) == 1 else cases
           Path("arena-ci.yaml").write_text(yaml.safe_dump(cfg))
           PY
       - name: Check out source for compilation
-        if: inputs.source_ref != ''
+        if: inputs.image == ''
         uses: actions/checkout@v4
         with:
-          repository: ${{ inputs.source_repository }}
-          ref: ${{ inputs.source_ref }}
+          repository: ${{ inputs.source_repository || 'keycloak/keycloak' }}
+          ref: ${{ inputs.source_ref || '26.6.4' }}
           path: .arena-source
           persist-credentials: false
-      - name: Run selected cases
-        run: ./run.sh arena-ci.yaml
-      - name: Publish run summary and JUnit
+      - name: Execute CVE evidence with pytest
+        env:
+          ARENA_RECORDS: reports/records.json
+        run: |
+          mkdir -p reports
+          rc=0
+          python -m pytest cves --arena-config arena-ci.yaml --alluredir reports/allure-results --junitxml reports/junit.xml || rc=$?
+          if [ "$rc" -gt 1 ]; then exit "$rc"; fi
+      - name: Classify results and publish summary
         if: always()
         run: python ci/report.py
-      - name: Upload reports
+      - name: Generate self-contained Allure HTML
+        if: always()
+        run: npx --yes --package=allure-commandline@2.34.1 allure generate --single-file reports/allure-results -o reports/html --clean
+      - name: Upload evidence and report
         if: always()
         uses: actions/upload-artifact@v4
         with:

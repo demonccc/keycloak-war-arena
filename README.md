@@ -1,53 +1,45 @@
 # Keycloak War Arena
 
-Run documented black-box security checks against a disposable Keycloak Community instance. Each run starts its own Compose project with PostgreSQL, publishes Keycloak on a random loopback port, writes a JSON report and removes the stack and its database volumes.
+Select CVEs in YAML, execute their evidence checks with pytest, and open one Allure report with a verdict per variant/CVE and a result per test. Reports describe the configured checks. Passing source-identity evidence alone does not certify exploit resistance or the safety of a deployment.
 
-## Quick start
+## Run
 
-Requires Docker with Compose v2, Bash, Python 3.9+ and PyYAML. Run from the repository root:
+Requires Python 3.10+, Bash, and Docker Compose v2 for image checks. From the root:
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+git clone --depth 1 --branch 26.6.4 https://github.com/keycloak/keycloak .arena-source
 ./run.sh arena.yaml
 ```
 
-Edit the top-level `tests` field in the YAML. Use `all`, a single case ID such as `admin-auth`, or a list such as `[pkce-metadata, jwks-public]`. Lists run in the specified order. Unknown or duplicate IDs stop the run before Docker starts.
+The local launcher prints a fresh report directory, runs pytest and summarizes the results. It preserves a failing exit on test assertions for local development. To render local HTML, use Allure CLI 2.34.1: `allure generate --single-file <run-dir>/allure-results -o <run-dir>/html`.
 
-## Choose the build
-
-**Registry image.** Set `keycloak.mode: image` and `keycloak.image` to a full image reference. The default is the upstream Community image on Quay. Docker Hub (`docker.io/owner/image:tag`), other registries and local Docker images also work. Pin a registry digest for repeatable comparisons. Use an image compatible with the Keycloak 26.x entrypoint and environment.
-
-**Source checkout.** Use this alternate YAML to compile the checked-out revision of the source repository, including local edits:
+## Selection and comparison
 
 ```yaml
-keycloak:
-  mode: source
-  source: ../keycloak
-tests: all
+cves: [CVE-2026-18963, CVE-2026-54291]  # or all, or one CVE string
+variants:
+  base:
+    source: .arena-source
+    image: quay.io/keycloak/keycloak:26.6.4
+  candidate:
+    source: ../my-keycloak
+    build: true
 ```
 
-The source path is relative to the YAML file. Use a checkout containing only source intended for the Docker build context. The multi-stage Dockerfile targets Keycloak Community 26.6.x. It runs the checkout's Maven wrapper with JDK 21, builds the Quarkus distribution and packages it into a runtime image. First builds require network access to Maven and the base-image registries. The per-run local image tag is removed after the run.
+Each selected CVE runs against each named variant. Paths are relative to the YAML. A source-only variant needs just a checkout; an image-only variant needs just a Docker reference. If both are supplied, match their revisions yourself. Missing evidence is inconclusive. An explicitly configured missing checkout is a setup error. For reproducibility, pin source commits and image digests. Only the runtime fixture starts Compose. It uses a private PostgreSQL volume and random loopback port per project; source builds use the existing multi-stage JDK 21 Dockerfile.
 
 ## Cases
 
-| ID | Check | Passing evidence |
-| --- | --- | --- |
-| admin-auth | Anonymous GET of the master realm Admin REST resource | HTTP 401 |
-| jwks-public | Inspect the published realm JWKS | At least one signing key, no private JWK fields |
-| pkce-metadata | Read OIDC discovery metadata | S256 appears among advertised methods |
+- **CVE-2026-18963**: two source-identity checks for the 26.6.4 reset backport. Each compares a complete production file with the unchanged Community version and the reference adaptation of [the upstream correction](https://github.com/keycloak/keycloak/commit/dc2d4e524b4dae85aedc87ca28b9e4fa567d56c1). Unknown hashes are inconclusive, including equivalent implementations. Scope is fingerprint evidence, not a functional regression.
+- **CVE-2026-54291**: checks packaged pgJDBC JAR filenames in the running upstream distribution against the [pgJDBC advisory](https://jdbc.postgresql.org/security/). Upstream versions 42.7.4–42.7.11 fail; other 42.7.x releases pass. Unrecognized packaging requires review. This checks component inventory, not connection behavior.
 
-These checks cover the listed contracts. A passing metadata or access check alone does not certify remediation of a CVE.
+Add a folder under `cves/<CVE-ID>/` with one or more pytest tests. Use `checkout` for local source or `runtime` for a running image. Give each assertion a diagnostic containing expected and observed evidence. Use `pytest.skip(reason)` when evidence cannot be evaluated. Use assertion failures only for findings; setup/tooling failures should raise ordinary exceptions. Add pytest plugins to requirements when a particular suite needs them. The original generic HTTP checks remain under `cases/` as examples, outside CVE scoring.
 
-To add a case, create `cases/<id>/case.yaml` with a `title` and case-specific parameters, and `cases/<id>/run.sh`. Put implementation files alongside them. The runner invokes Bash in that directory, so the script can compile and run its own code. It provides `ARENA_URL`, `CASE_CONFIG` and `ARENA_PYTHON`. Use exit 0 for pass and a nonzero exit for failure. Print a short diagnostic without credentials or key material. Each case has a 120-second deadline.
+## Reports and CI
 
-## Results
+The workflow runs on PRs, pushes to main and manual dispatch. By default it checks out the published Community 26.6.4 source alongside its image. Dispatch can select CVEs, a different image, or a public source repo/ref to build. The artifact contains the effective YAML, JUnit XML, raw Allure results, per-test records, Markdown summary and standalone HTML. Open `reports/html/index.html` (or `html/index.html` inside the reports directory) and select **Suites → variant → CVE and verdict → test**. Attachments and assertion messages explain the evidence.
 
-Reports in `reports/arena-<id>.json` record UTC start time, selected cases, requested image, actual Docker image ID, available registry digests, and per-case status and output. Local builds can have an empty registry digest list. Setup errors and cleanup failures are recorded separately and return a nonzero process exit. Cases share the run's disposable database; isolate any fixtures your case creates.
-
-## GitHub Actions
-
-The arena runs on pull requests and pushes to main using `arena.yaml`. In the Actions tab select **Keycloak War Arena → Run workflow** for a manual run. Optional inputs override the image, select cases, or build a public Keycloak fork at a chosen ref. A full commit SHA or registry digest makes a run easier to reproduce.
-
-Each attempt publishes a case table in the job summary and a downloadable artifact retained for 30 days. The artifact contains the run JSON, JUnit XML (one testcase per selected case), a Markdown summary and the effective YAML when available. Setup and cleanup errors appear as infrastructure errors; cases that never started are skipped.
+A CVE passes only if all its checks pass. Any execution error or unexecuted item takes precedence; otherwise an assertion failure yields FAIL and any skipped evidence yields INCONCLUSIVE. The Actions run can succeed with findings. Missing results, collection/setup/cleanup errors and report publication failures fail the job. Always-upload steps preserve available evidence.

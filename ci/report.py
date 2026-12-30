@@ -1,66 +1,57 @@
-"""Render one Actions job's arena output as a summary and JUnit XML."""
+"""Classify evidence independently of pytest's shared failure/error exit code."""
+import html
 import json
 import os
-import re
-import xml.etree.ElementTree as ET
+import sys
+from collections import defaultdict
 from pathlib import Path
 
-
-def clean(text):
-    return re.sub(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", "", str(text))
+PRIORITY = ["ERROR", "NOT RUN", "FAIL", "INCONCLUSIVE", "PASS"]
 
 
-def render(report, directory):
-    suite = ET.Element("testsuite", name="keycloak-war-arena")
-    properties = ET.SubElement(suite, "properties")
-    for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA"):
-        ET.SubElement(properties, "property", name=key, value=os.getenv(key, ""))
-    for key in ("started_at", "image", "image_id"):
-        ET.SubElement(properties, "property", name=key, value=clean(report.get(key, "")))
-    rows = []
-    counts = {"failures": 0, "errors": 0, "skipped": 0}
-
-    def add(name, status, detail):
-        case = ET.SubElement(suite, "testcase", classname="arena", name=clean(name))
-        if status != "pass":
-            tag, count = {"fail": ("failure", "failures"), "error": ("error", "errors"),
-                          "skipped": ("skipped", "skipped")}[status]
-            counts[count] += 1
-            ET.SubElement(case, tag).text = clean(detail)
-        elif detail:
-            ET.SubElement(case, "system-out").text = clean(detail)
-        rows.append((name, status))
-
-    results = {item["id"]: item for item in report.get("results", [])}
-    for name in report.get("selected", []):
-        item = results.get(name)
-        if item:
-            add(name, item["status"], item["detail"])
-        else:
-            add(name, "skipped", "Case did not start")
-    if report.get("error"):
-        add("arena.setup-or-execution", "error", report["error"])
-    if report.get("cleanup_errors"):
-        add("arena.cleanup", "error", "\n".join(report["cleanup_errors"]))
-    suite.set("tests", str(len(rows)))
-    for key, value in counts.items():
-        suite.set(key, str(value))
-    directory.mkdir(exist_ok=True)
-    ET.ElementTree(suite).write(directory / "junit.xml", encoding="utf-8", xml_declaration=True)
-    lines = ["## Keycloak War Arena", "", "| Case | Result |", "| --- | --- |"]
-    lines.extend(f"| {name} | {status} |" for name, status in rows)
-    summary = "\n".join(lines) + "\n"
+def publish(directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    source = directory / "records.json"
+    data = json.loads(source.read_text()) if source.exists() else {"pytest_exit": None, "tests": []}
+    groups = defaultdict(list)
+    for test in data["tests"]:
+        groups[test["variant"], test["cve"]].append(test)
+    invalid = not groups or data["pytest_exit"] not in (0, 1)
+    lines = ["# Keycloak War Arena", "", "| Variant | CVE | Verdict | Tests |", "|---|---|---|---:|"]
+    details = []
+    verdicts = {}
+    for (variant, cve), tests in sorted(groups.items()):
+        states = {t["status"] for t in tests}
+        verdict = next(s for s in PRIORITY if s in states)
+        invalid |= bool(states & {"ERROR", "NOT RUN"})
+        verdicts[variant, cve] = verdict
+        lines.append(f"| {variant} | {cve} | {verdict} | {len(tests)} |")
+        details.extend([f"\n### {variant} / {cve}", ""] +
+                       [f"- **{t['status']}** — {t['name']} — {html.escape(t['message'].splitlines()[0][:500])}" for t in tests])
+    if data["pytest_exit"] == 1 and all(t["status"] not in ("ERROR", "FAIL") for t in data["tests"]):
+        invalid = True
+    if invalid:
+        lines.append("\n**Incomplete execution.** Inspect the job log and test diagnostics.")
+    summary = "\n".join(lines + details) + "\n"
     (directory / "summary.md").write_text(summary)
     if os.getenv("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
             stream.write(summary)
+    # Preserve individual test statuses and expose group verdicts in Allure's Suites tree.
+    for path in (directory / "allure-results").glob("*-result.json"):
+        result = json.loads(path.read_text())
+        labels = result["labels"]
+        values = {label["name"]: label["value"] for label in labels}
+        key = values.get("arenaVariant"), values.get("arenaCve")
+        if key in verdicts:
+            result["labels"] = [label for label in labels if label["name"] not in ("suite", "parentSuite")]
+            result["labels"].extend([{"name": "parentSuite", "value": key[0]},
+                                     {"name": "suite", "value": f"{key[1]} — {verdicts[key]}"}])
+            path.write_text(json.dumps(result))
+    if not any((directory / "allure-results").glob("*-result.json")):
+        invalid = True
+    return int(invalid)
 
 
 if __name__ == "__main__":
-    directory = Path("reports")
-    reports = sorted(directory.glob("arena-*.json"))
-    report = (json.loads(reports[0].read_text()) if len(reports) == 1
-              else {"error": f"Expected one run report, found {len(reports)}. See job log."})
-    render(report, directory)
-    if report.get("error"):
-        raise SystemExit(1)
+    sys.exit(publish(Path(sys.argv[1] if len(sys.argv) > 1 else "reports")))

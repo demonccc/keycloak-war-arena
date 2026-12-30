@@ -1,9 +1,11 @@
-keycloak:
-  mode: image
-  image: quay.io/keycloak/keycloak:26.6.4
-  # For a local checkout (relative to this YAML):
-  # mode: source
-  # source: ../keycloak
-tests: all
-# tests: admin-auth
-# tests: [jwks-public, pkce-metadata]
+cves: all
+# cves: CVE-2026-18963
+# cves: [CVE-2026-18963, CVE-2026-54291]
+variants:
+  base:
+    image: quay.io/keycloak/keycloak:26.6.4
+    # Optional matching checkout for source evidence:
+    source: .arena-source
+  # candidate:
+  #   source: ../keycloak
+  #   build: true
