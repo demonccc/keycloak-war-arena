@@ -45,3 +45,9 @@ To add a case, create `cases/<id>/case.yaml` with a `title` and case-specific pa
 ## Results
 
 Reports in `reports/arena-<id>.json` record UTC start time, selected cases, requested image, actual Docker image ID, available registry digests, and per-case status and output. Local builds can have an empty registry digest list. Setup errors and cleanup failures are recorded separately and return a nonzero process exit. Cases share the run's disposable database; isolate any fixtures your case creates.
+
+## GitHub Actions
+
+The arena runs on pull requests and pushes to main using `arena.yaml`. In the Actions tab select **Keycloak War Arena → Run workflow** for a manual run. Optional inputs override the image, select cases, or build a public Keycloak fork at a chosen ref. A full commit SHA or registry digest makes a run easier to reproduce.
+
+Each attempt publishes a case table in the job summary and a downloadable artifact retained for 30 days. The artifact contains the run JSON, JUnit XML (one testcase per selected case), a Markdown summary and the effective YAML when available. Setup and cleanup errors appear as infrastructure errors; cases that never started are skipped.
