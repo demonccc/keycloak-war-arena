@@ -31,17 +31,27 @@ for name, spec in cfg["variants"].items():
         continue
     if isinstance(repo, str):
         repo = repo.removeprefix("https://github.com/").rstrip("/").removesuffix(".git")
-    if not repo or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or not isinstance(ref, str) or not ref or ref.startswith("-"):
-        raise ValueError(f"{name} requires a GitHub owner/repository and ref")
+    if not repo or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or (ref and (not isinstance(ref, str) or ref.startswith("-"))):
+        raise ValueError(f"{name} requires a valid GitHub repository and optional ref")
     spec["repository"] = repo
-    spec.pop("image", None)
+    if spec.get("image"):
+        spec["ignored_image"] = spec.pop("image")
     spec["build"] = True
     checkout = (Path(".arena-source") / name).resolve()
     checkout.mkdir(parents=True)
     def git(*args):
         return subprocess.check_output(["git", "-C", str(checkout), *args], text=True).strip()
     git("init", "-q")
-    git("fetch", "--depth=1", f"https://github.com/{repo}.git", ref)
+    remote = f"https://github.com/{repo}.git"
+    spec["default_ref"] = not ref
+    if not ref:
+        head = git("ls-remote", "--symref", remote, "HEAD")
+        match = re.search(r"^ref: (refs/heads/[^\t\n]+)\tHEAD$", head, re.MULTILINE)
+        if not match:
+            raise ValueError(f"Could not resolve the default branch of {repo}")
+        ref = match.group(1)
+    spec["ref"] = ref
+    git("fetch", "--depth=1", remote, ref)
     git("checkout", "-q", "--detach", "FETCH_HEAD")
     spec["source"] = str(checkout)
     spec["commit"] = git("rev-parse", "HEAD")

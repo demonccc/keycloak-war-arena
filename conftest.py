@@ -109,19 +109,14 @@ def pytest_generate_tests(metafunc):
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
     seen = set()
-    excluded = []
-    selected = []
     for item in items:
         if ROOT / "cves" not in item.path.parents:
-            selected.append(item)
             continue
         cve = config.arena_suites[item.path.relative_to(ROOT / "cves").parts[0]]
         mode, _ = config.arena_execution[cve]
         name = item.callspec.params["variant"]
         if mode == "source" and not config.arena_variants[name].get("source"):
-            excluded.append(item)
-            continue
-        selected.append(item)
+            item.add_marker(pytest.mark.skip(reason="Source check skipped: only a container image was supplied"))
         fixtures = {"source": "checkout", "image": "candidate_image", "runtime": "runtime"}
         required = fixtures[mode]
         if mode != "runtime" and "runtime" in item.fixturenames:
@@ -140,17 +135,14 @@ def pytest_collection_modifyitems(config, items):
             raise pytest.UsageError(f"{cve}: missing expected_final for {test_name}")
         item.arena_expected = config.arena_expectations[cve][test_name]
         seen.add((name, cve, test_name))
-    if excluded:
-        config.hook.pytest_deselected(items=excluded)
     def phase(item):
         if ROOT / "cves" not in item.path.parents:
             return ("", 0)
         cve = config.arena_suites[item.path.relative_to(ROOT / "cves").parts[0]]
         return (item.callspec.params["variant"], {"source": 0, "image": 1, "runtime": 2}[config.arena_execution[cve][0]])
-    items[:] = sorted(selected, key=phase)
+    items.sort(key=phase)
     expected = {(v, c, test) for v, target in config.arena_variants.items()
                 for c, tests in config.arena_expectations.items()
-                if config.arena_execution[c][0] != "source" or target.get("source")
                 for test in tests}
     if not expected:
         raise pytest.UsageError("No selected CVE applies to the given input: source checks require repository and ref")
@@ -183,14 +175,19 @@ def candidate_image(target):
     if built:
         source = target["source"]
         dockerfile = source / "Dockerfile"
-        if dockerfile.is_file():
-            flags = ["-B", "-DskipTestsuite", "-DskipExamples", "-DskipTests"]
-            subprocess.run(["bash", "mvnw", *flags, "clean", "install"], cwd=source, check=True)
-            subprocess.run(["bash", "mvnw", *flags, "-f", "quarkus/pom.xml", "clean", "install"],
-                           cwd=source, check=True)
-        else:
-            dockerfile = ROOT / "docker/Dockerfile"
-        subprocess.run(["docker", "build", "-t", image, "-f", str(dockerfile), str(source)], check=True)
+        try:
+            if dockerfile.is_file():
+                flags = ["-B", "-DskipTestsuite", "-DskipExamples", "-DskipTests"]
+                subprocess.run(["bash", "mvnw", *flags, "clean", "install"], cwd=source, check=True)
+                subprocess.run(["bash", "mvnw", *flags, "-f", "quarkus/pom.xml", "clean", "install"],
+                               cwd=source, check=True)
+            else:
+                dockerfile = ROOT / "docker/Dockerfile"
+            subprocess.run(["docker", "build", "-t", image, "-f", str(dockerfile), str(source)], check=True)
+        except (subprocess.CalledProcessError, OSError) as exc:
+            target["build_result"] = f"Image build failed: {exc}"
+            pytest.skip(target["build_result"])
+        target["build_result"] = "Image built successfully"
     else:
         probe = subprocess.run(["docker", "image", "inspect", image], stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL)
@@ -238,7 +235,8 @@ def evidence(request, variant, target):
     allure.dynamic.parameter("variant", variant)
     if target.get("image"):
         allure.dynamic.parameter("image", target["image"])
-    if "candidate_image" in request.fixturenames:
+    suite = request.config.arena_suites.get(request.node.path.parent.name)
+    if suite and request.config.arena_execution[suite][0] in ("image", "runtime"):
         rt = request.getfixturevalue("candidate_image")
         allure.dynamic.parameter("image_id", rt["image_id"])
         allure.dynamic.parameter("digests", rt["digests"])
@@ -288,7 +286,9 @@ def pytest_runtest_makereport(item, call):
         if record["status"] != "ERROR":
             record.update(status=status, message=str(call.excinfo.value) if call.excinfo else str(rep.longrepr))
     elif rep.skipped and record["status"] not in ("ERROR", "FAIL"):
-        record.update(status="INCONCLUSIVE", message=str(rep.longrepr))
+        reason = str(rep.longrepr[2]) if isinstance(rep.longrepr, tuple) else str(rep.longrepr)
+        omitted = "Source check skipped:" in reason or "Image build failed:" in reason
+        record.update(status="SKIPPED" if omitted else "INCONCLUSIVE", message=reason)
     elif rep.when == "call" and rep.passed:
         if record["observed"] is None:
             record.update(status="ERROR", message="Test returned without providing its final observations")
@@ -301,4 +301,7 @@ def pytest_sessionfinish(session, exitstatus):
     if path:
         records = list(getattr(session.config, "arena_items", {}).values())
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        Path(path).write_text(json.dumps({"pytest_exit": int(exitstatus), "tests": records}, indent=2))
+        Path(path).write_text(json.dumps({"pytest_exit": int(exitstatus), "tests": records,
+                                         "targets": {name: {key: spec[key] for key in
+                                             ("repository", "ref", "default_ref", "commit", "image", "ignored_image", "build_result")
+                                             if key in spec} for name, spec in getattr(session.config, "arena_variants", {}).items()}}, indent=2))

@@ -6,7 +6,7 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-PRIORITY = ["FAIL", "ERROR", "NOT RUN", "INCONCLUSIVE", "PASS"]
+PRIORITY = ["FAIL", "ERROR", "NOT RUN", "INCONCLUSIVE", "SKIPPED", "PASS"]
 
 
 def publish(directory):
@@ -18,16 +18,30 @@ def publish(directory):
         groups[test["variant"], test["cve"]].append(test)
     invalid = not groups or data["pytest_exit"] not in (0, 1)
     lines = ["# Keycloak War Arena", "", "| Variant | CVE | Verdict | Tests |", "|---|---|---|---:|"]
+    targets = ["## Run inputs and build", ""]
+    for name, target in data.get("targets", {}).items():
+        targets.append(f"### {name}")
+        if target.get("repository"):
+            origin = "repository default" if target.get("default_ref") else "requested"
+            targets.append(f"- Repository: `{target['repository']}`, {origin} ref: `{target['ref']}`, commit: `{target['commit']}`")
+        if target.get("ignored_image"):
+            targets.append(f"- Ignored image `{target['ignored_image']}` because repository takes priority.")
+        if target.get("image"):
+            targets.append(f"- Supplied image: `{target['image']}`")
+        if target.get("build_result"):
+            targets.append(f"- Build: {target['build_result']}")
+        targets.append("")
+    lines[2:2] = targets
     details = []
     verdicts = {}
     for (variant, cve), tests in sorted(groups.items()):
         states = {t["status"] for t in tests}
         verdict = next(s for s in PRIORITY if s in states)
-        invalid |= bool(states & {"ERROR", "NOT RUN"})
+        invalid |= "NOT RUN" in states
         verdicts[variant, cve] = verdict
         lines.append(f"| {variant} | {cve} | {verdict} | {len(tests)} |")
         details.extend([f"\n### {variant} / {cve}", ""] +
-                       [f"- **{t['status']}** — {t['name']} — {html.escape(t['message'].splitlines()[0][:500])}" for t in tests])
+                       [f"- **{t['status']}** — {t['name']} — {html.escape((t['message'].splitlines() or ['No diagnostic'])[0][:500])}" for t in tests])
     if data["pytest_exit"] == 1 and all(t["status"] not in ("ERROR", "FAIL") for t in data["tests"]):
         invalid = True
     if invalid:

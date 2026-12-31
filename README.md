@@ -8,9 +8,11 @@ In **Run workflow**, supply an image reference or a GitHub repository and ref (b
 
 | Input | Execution |
 |---|---|
-| Image | Run selected image inspections and runtime tests. Deselect source tests. |
-| Repository and ref | Run source tests first. When selected tests need an image, compile and build the checkout, then run image inspections and runtime tests against that build. |
-| Both | Use the repository and ref. |
+| Image | Run selected image inspections and runtime tests. List selected source checks as SKIPPED with the missing-source reason, including selections containing only source checks. |
+| Repository, optional ref | Run source tests first. When selected tests need an image, compile and build the checkout, then run image inspections and runtime tests against that build. |
+| Both | Use the repository. Record the ignored image in the report. |
+
+An empty ref resolves to the repository’s default branch. The summary identifies default or requested ref and the exact commit. A failed compilation or image build skips all dependent checks and preserves earlier source results.
 
 Repository builds use the root Dockerfile when present, with the checkout as build context and the Keycloak distribution compiled first. Otherwise the Arena Dockerfile compiles and packages the distribution in its build stage. Each variant shares its candidate image across the image and runtime suites. Requested and resolved inputs are included in the report artifact.
 
@@ -29,4 +31,4 @@ A runtime suite can declare `compose: compose.yaml` to load the overlay in its C
 - CVE-2026-18963 is pending a functional regression check. It is reported as INCONCLUSIVE until coverage exists.
 - CVE-2026-54291 inventories the upstream pgJDBC JAR packaged in the image and checks the affected dependency range. Unrecognized builds require review.
 
-All checks passing yields PASS. An assertion finding yields FAIL. A skipped check yields INCONCLUSIVE unless another check failed. Infrastructure errors and unfinished tests take priority. Findings remain visible in a completed run. Infrastructure and reporting failures mark the job failed and the upload step preserves available diagnostics.
+All checks passing yields PASS. An assertion finding yields FAIL. A skipped check yields INCONCLUSIVE unless another check failed. Test failures, test setup errors, and failed image builds are reported as results and allow the job to finish successfully. Incomplete collection, runner failures, and failures producing or uploading evidence can still fail the job.
