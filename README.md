@@ -1,6 +1,6 @@
 # Keycloak War Arena
 
-Start the Arena manually with **Actions → Keycloak War Arena → Run workflow**. Open **Actions → Keycloak War Arena → run → Artifacts** and download **arena-RUN_ID-attempt-N**. Extract the ZIP and open **html/index.html**. In **Suites**, select the variant and CVE to inspect each test. The run summary and the artifact's **summary.md** also list each verdict and its reason. The artifact includes JUnit XML, raw Allure results, test records, and the requested and resolved configurations. Retention is 30 days.
+Start the Arena manually with **Actions → Keycloak War Arena → Run workflow**. Open **Actions → Keycloak War Arena → run → Artifacts** and download **arena-RUN_ID-attempt-N**. Extract the ZIP and open **html/index.html**. In **Suites**, select the CVE to inspect each test. The run summary and the artifact's **summary.md** also list each verdict and its reason. The artifact includes JUnit XML, raw Allure results, test records, and the requested and resolved configurations. Retention is 30 days.
 
 ## Configure a run
 
@@ -29,6 +29,8 @@ Place each suite in its own directory under **cves/**. Give its YAML manifest a 
 | `source` | `checkout` | Files in the selected source checkout |
 | `image` | `candidate_image` | Files packaged in the selected container image |
 | `runtime` | `runtime` | Responses or state from a running Keycloak instance |
+
+The summary records Compose startup, the services and suite configuration used, Keycloak readiness, and volume removal. Each runtime module gets a fresh Compose project. Store its realm, seed data and services in the CVE directory. Image advisory checks share the immutable image scan. A blank test result means there was no pass/fail observation. The impact column explains missing evidence or inapplicable checks.
 
 A runtime suite can declare `compose: compose.yaml` to load the overlay in its CVE directory. Image inspections can use a short-lived container with its entrypoint overridden. Add pytest plugins in **requirements.txt** as needed.
 

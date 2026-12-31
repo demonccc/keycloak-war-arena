@@ -74,6 +74,7 @@ def pytest_configure(config):
     config.arena_variants = variants
     config.arena_suites = {catalog[name].parent.name: name for name in selected}
     config.arena_scan_manifests = set()
+    config.arena_environments = {}
     config.arena_execution = {}
     config.arena_expectations = {}
     for cve in selected:
@@ -254,10 +255,20 @@ def runtime(candidate_image, request):
     if overlay:
         compose.extend(["-f", str(overlay)])
 
+    events = request.config.arena_environments.setdefault(cve, [])
+    def event(message):
+        events.append(message)
+        terminal = request.config.pluginmanager.getplugin("terminalreporter")
+        if terminal:
+            terminal.write_line(f"[{cve}] {message}")
+
     def execute(*args):
         return subprocess.check_output(args, env=env, text=True).strip()
 
     try:
+        services = execute(*compose, "config", "--services").splitlines()
+        definition = str(overlay.relative_to(ROOT)) if overlay else "compose.yaml"
+        event(f"Iniciando Compose {project} · {definition} · servicios: {', '.join(services)}")
         execute(*compose, "up", "-d")
         container = execute(*compose, "ps", "-q", "keycloak")
         address = execute(*compose, "port", "keycloak", "8080")
@@ -265,17 +276,18 @@ def runtime(candidate_image, request):
             raise RuntimeError(f"Unexpected port mapping: {address}")
         base = "http://" + address
         wait_ready(base)
-        services = execute(*compose, "config", "--services").splitlines()
+        event("Keycloak respondió al chequeo de disponibilidad")
         mailbox = "http://" + execute(*compose, "port", "mailpit", "8025") if "mailpit" in services else None
         yield {**candidate_image, "url": base, "container": container, "mailbox": mailbox}
     finally:
         execute(*compose, "down", "-v", "--remove-orphans")
+        event("Entorno eliminado con sus volúmenes")
 
 
 
 @pytest.fixture(autouse=True)
 def evidence(request, variant, target):
-    allure.dynamic.parameter("variant", variant)
+    # Variant keys are internal. Show the actual target in the report.
     if target.get("image"):
         allure.dynamic.parameter("image", target["image"])
     suite = request.config.arena_suites.get(request.node.path.parent.name)
@@ -311,7 +323,7 @@ def pytest_collection_finish(session):
                 "variant": item.callspec.params["variant"], "expected": item.arena_expected, "observed": None,
                 "cve": suite,
                 "execution": session.config.arena_execution[suite][0],
-                "name": item.name, "status": "NOT RUN", "message": "Test did not finish",
+                "name": item.originalname, "status": "NOT RUN", "message": "Test did not finish",
             }
 
 
@@ -323,6 +335,8 @@ def pytest_runtest_makereport(item, call):
     if record is None:
         return
     record["observed"] = getattr(item, "arena_observed", None)
+    if hasattr(item, "arena_package_finding"):
+        record["packages"] = item.arena_package_finding
     if rep.failed:
         assertion = call.excinfo and call.excinfo.errisinstance((AssertionError, pytest.fail.Exception))
         status = "FAIL" if rep.when == "call" and assertion else "ERROR"
@@ -345,6 +359,7 @@ def pytest_sessionfinish(session, exitstatus):
         records = list(getattr(session.config, "arena_items", {}).values())
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_text(json.dumps({"pytest_exit": int(exitstatus), "tests": records,
+                                         "environments": getattr(session.config, "arena_environments", {}),
                                          "targets": {name: {key: spec[key] for key in
                                              ("repository", "ref", "default_ref", "commit", "image", "ignored_image", "build_result")
                                              if key in spec} for name, spec in getattr(session.config, "arena_variants", {}).items()}}, indent=2))

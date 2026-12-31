@@ -6,7 +6,25 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-PRIORITY = ["FAIL", "ERROR", "NOT RUN", "INCONCLUSIVE", "SKIPPED", "PASS"]
+MARK = {"PASS": "✅", "FAIL": "❌"}
+
+
+def impact(tests):
+    states = {test["status"] for test in tests}
+    for test in tests:
+        if test["status"] == "FAIL" and test.get("observed") is not None:
+            if test.get("packages"):
+                return "❌ Afecta según el aviso del paquete"
+            return "❌ Afecta según el control"
+    if states == {"PASS"}:
+        return "✅ No afecta según los controles ejecutados"
+    if all("Source check skipped:" in t["message"] for t in tests):
+        return "No corresponde · requiere código"
+    if any("Image build failed:" in t["message"] for t in tests):
+        return "Sin evaluar · falló el build"
+    if "ERROR" in states:
+        return "Sin determinar · error de ejecución"
+    return "Sin determinar"
 
 
 def publish(directory):
@@ -17,39 +35,46 @@ def publish(directory):
     for test in data["tests"]:
         groups[test["variant"], test["cve"]].append(test)
     invalid = not groups or data["pytest_exit"] not in (0, 1)
-    lines = ["# Keycloak War Arena", "", "| Variant | CVE | Verdict | Tests |", "|---|---|---|---:|"]
-    targets = ["## Run inputs and build", ""]
-    for name, target in data.get("targets", {}).items():
-        targets.append(f"### {name}")
+    lines = ["# Keycloak War Arena", ""]
+    for target in data.get("targets", {}).values():
         if target.get("repository"):
-            origin = "repository default" if target.get("default_ref") else "requested"
-            targets.append(f"- Repository: `{target['repository']}`, {origin} ref: `{target['ref']}`, commit: `{target['commit']}`")
-        if target.get("ignored_image"):
-            targets.append(f"- Ignored image `{target['ignored_image']}` because repository takes priority.")
+            origin = "predeterminada" if target.get("default_ref") else "solicitada"
+            lines.append(f"Repositorio: `{target['repository']}` · Ref {origin}: `{target['ref']}` · Commit: `{target['commit']}`")
         if target.get("image"):
-            targets.append(f"- Supplied image: `{target['image']}`")
+            lines.append(f"Imagen: `{target['image']}`")
+        if target.get("ignored_image"):
+            lines.append(f"Imagen omitida por prioridad del repositorio: `{target['ignored_image']}`")
         if target.get("build_result"):
-            targets.append(f"- Build: {target['build_result']}")
-        targets.append("")
-    lines[2:2] = targets
+            lines.append(f"Build: {target['build_result']}")
+    lines.extend(["", "| CVE | Comprobación | Resultado del test | Afectación del CVE |",
+                  "|---|---|:---:|---|"])
     details = []
     verdicts = {}
-    for (variant, cve), tests in sorted(groups.items()):
-        states = {t["status"] for t in tests}
-        verdict = next(s for s in PRIORITY if s in states)
-        invalid |= "NOT RUN" in states
-        verdicts[variant, cve] = verdict
-        lines.append(f"| {variant} | {cve} | {verdict} | {len(tests)} |")
-        details.extend([f"\n### {variant} / {cve}", ""] +
-                       [f"- **{t['status']}** — {t['name']} — {html.escape((t['message'].splitlines() or ['No diagnostic'])[0][:500])}" for t in tests])
-    if data["pytest_exit"] == 1 and all(t["status"] not in ("ERROR", "FAIL") for t in data["tests"]):
-        invalid = True
+    modes = {"image": "Imagen", "source": "Código", "runtime": "Keycloak en ejecución"}
+    for key, tests in sorted(groups.items()):
+        _, cve = key
+        verdicts[key] = impact(tests)
+        details.extend([f"\n### {cve}", ""])
+        for test in tests:
+            state = test["status"]
+            invalid |= state == "NOT RUN"
+            name = test["name"].removesuffix(f"[{key[0]}]")
+            mark = MARK.get(state, "")
+            lines.append(f"| {cve} | {modes.get(test.get('execution'), '')} · `{name}` | {mark} | {verdicts[key]} |")
+            message = html.escape(test["message"].strip()[:500])
+            details.append(f"- {mark} `{name}` {message}")
+            for pkg in test.get("packages", []):
+                details.append(f"  - `{pkg['PkgName']}` · instalada `{pkg['InstalledVersion']}` · corrección `{pkg.get('FixedVersion') or 'sin dato'}`")
+            if test.get("observed") is not None:
+                details.append(f"  - Esperado: `{json.dumps(test['expected'], sort_keys=True)}` · Observado: `{json.dumps(test['observed'], sort_keys=True)}`")
+    if data.get("environments"):
+        lines += ["", "## Entornos de prueba", ""]
+        for cve, events in data["environments"].items():
+            lines.append(f"**{cve}**")
+            lines.extend(f"- {event}" for event in events)
+            lines.append("")
     if invalid:
-        lines.append("\n**Incomplete execution.** Inspect the job log and test diagnostics.")
-    for test in data["tests"]:
-        details.extend([f"\n**{test['variant']} / {test['cve']} / {test['name']}**",
-                        f"- Expected: `{json.dumps(test['expected'], sort_keys=True)}`",
-                        f"- Observed: `{json.dumps(test['observed'], sort_keys=True)}`"])
+        lines.append("\nEjecución incompleta. Revisá el diagnóstico del job.")
     summary = "\n".join(lines + details) + "\n"
     (directory / "summary.md").write_text(summary)
     if os.getenv("GITHUB_STEP_SUMMARY"):
@@ -63,8 +88,10 @@ def publish(directory):
         key = values.get("arenaVariant"), values.get("arenaCve")
         if key in verdicts:
             result["labels"] = [label for label in labels if label["name"] not in ("suite", "parentSuite")]
-            result["labels"].extend([{"name": "parentSuite", "value": key[0]},
-                                     {"name": "suite", "value": f"{key[1]} — {verdicts[key]}"}])
+            result["labels"].append({"name": "suite", "value": f"{key[1]} · {verdicts[key]}"})
+            result["labels"] = [label for label in result["labels"] if label["name"] != "arenaVariant"]
+            result["parameters"] = [p for p in result.get("parameters", []) if p["name"] != "variant"]
+            result["name"] = result["name"].removesuffix(f"[{key[0]}]")
             path.write_text(json.dumps(result))
     if not any((directory / "allure-results").glob("*-result.json")):
         invalid = True
