@@ -12,7 +12,7 @@ def test_trivy_advisory(request, trivy_findings):
     request.node.arena_package_finding = matches
     allure.attach(json.dumps(matches, indent=2), "Trivy", allure.attachment_type.JSON)
     if matches:
-        pytest.fail(f"Trivy reportó el CVE en {len(matches)} entrada(s) del escaneo")
+        pytest.fail(f"Trivy reported the CVE in {len(matches)} scan entries")
 
 
 def test_verified_maven_advisory(request, jar_hashes, observe_final):
@@ -27,5 +27,5 @@ def test_verified_maven_advisory(request, jar_hashes, observe_final):
                           allure.attachment_type.JSON)
             observe_final(verified_affected_artifact=True)
     if any(jar["upstream_sha256"] and jar["sha256"] != jar["upstream_sha256"] for jar in evidence):
-        pytest.skip("Contenido diferente del JAR publicado en Maven Central; requiere revisión del build")
-    pytest.skip("Sin evidencia suficiente para determinar la afectación de esta imagen")
+        pytest.skip("JAR contents differ from the Maven Central release. Review the build.")
+    pytest.skip("Insufficient evidence to determine whether this image is affected")

@@ -14,7 +14,7 @@ MARK = {"PASS": "✅", "FAIL": "❌"}
 
 def summarize_tests(tests):
     if not tests:
-        return "", "Falta implementar el test propio"
+        return "", "Dedicated test not implemented"
     passed = sum(t["status"] == "PASS" for t in tests)
     failed = sum(t["status"] == "FAIL" for t in tests)
     notes = []
@@ -23,21 +23,21 @@ def summarize_tests(tests):
         if state in MARK:
             continue
         if "Source check skipped:" in reason:
-            note = "Omitido: solo se recibió una imagen"
+            note = "Skipped: source code required; only an image was supplied"
         elif "Image build failed:" in reason:
-            note = "Omitido: falló el build"
+            note = "Skipped: image build failed"
         elif "Pending functional coverage" in reason:
-            note = "Falta implementar el control de autorización"
+            note = "Authorization check not implemented"
         elif state == "INCONCLUSIVE":
-            note = "Sin evidencia suficiente"
+            note = "Insufficient evidence"
         elif state == "ERROR":
-            note = "Error de ejecución"
+            note = "Execution error"
         else:
-            note = "No ejecutado"
+            note = "Not run"
         if note not in notes:
             notes.append(note)
     if any(t.get("partial") for t in tests):
-        notes.append("Cobertura parcial")
+        notes.append("Partial coverage")
     if len(tests) == 1:
         result = MARK.get(tests[0]["status"], "")
     else:
@@ -54,7 +54,7 @@ def lookup_severity(suite_ids, custom):
         for offset in range(0, len(ids), 50):
             batch = ids[offset:offset + 50]
             for name in batch:
-                ratings[name] = {"value": None, "source": "Red Hat", "reason": "Sin clasificación publicada"}
+                ratings[name] = {"value": None, "source": "Red Hat", "reason": "No published rating"}
             try:
                 response = client.get(url, params={"ids": ",".join(batch), "per_page": len(batch)},
                                       timeout=(5, 15))
@@ -71,7 +71,7 @@ def lookup_severity(suite_ids, custom):
                         ratings[name] = {"value": level, "source": "Red Hat"}
             except (requests.RequestException, ValueError) as exc:
                 for name in batch:
-                    ratings[name]["reason"] = f"Consulta no disponible ({type(exc).__name__})"
+                    ratings[name]["reason"] = f"Severity lookup unavailable ({type(exc).__name__})"
     return ratings
 
 
@@ -86,22 +86,22 @@ def publish(directory):
     lines = ["# Keycloak War Arena", ""]
     for target in data.get("targets", {}).values():
         if target.get("repository"):
-            origin = "predeterminada" if target.get("default_ref") else "solicitada"
-            lines.append(f"Repositorio: `{target['repository']}` · Ref {origin}: `{target['ref']}` · Commit: `{target['commit']}`")
+            origin = "default" if target.get("default_ref") else "requested"
+            lines.append(f"Repository: `{target['repository']}` · Ref ({origin}): `{target['ref']}` · Commit: `{target['commit']}`")
         if target.get("image"):
-            lines.append(f"Imagen: `{target['image']}`")
+            lines.append(f"Image: `{target['image']}`")
         if target.get("ignored_image"):
-            lines.append(f"Imagen omitida por prioridad del repositorio: `{target['ignored_image']}`")
+            lines.append(f"Image ignored because a repository was supplied: `{target['ignored_image']}`")
         if target.get("build_result"):
             lines.append(f"Build: {target['build_result']}")
-    lines.extend(["", "Trivy: ✅ sin hallazgo en el escaneo · ❌ reportado · — no aplica · ⚠️ sin resultado.",
-                  "", "| CVE / Test | Severidad | Tipo de test | Resultado del test | Trivy | Observación |",
-                  "|---|---|---|:---:|:---:|---|"])
+    lines.extend(["", "Trivy: ✅ no finding · ❌ finding reported · — not applicable · ⚠️ no result.",
+                  "", "| CVE / Control | Severity | Component | Test type | Result | Trivy | Notes |",
+                  "|---|---|---|---|:---:|:---:|---|"])
     ratings = lookup_severity({name for _, name in groups}, data.get("custom_severity", {}))
     (directory / "severity.json").write_text(json.dumps(ratings, ensure_ascii=False, indent=2))
     details = []
     suite_types = {}
-    modes = {"image": "Imagen", "source": "Código", "runtime": "Runtime"}
+    modes = {"image": "Image", "source": "Code", "runtime": "Runtime"}
     for key, tests in sorted(groups.items()):
         _, cve = key
         primary = [test for test in tests if not test.get("supplemental")]
@@ -111,17 +111,18 @@ def publish(directory):
             badge = "⚠️"
             if "packages" in scanner and scanner["status"] in ("PASS", "FAIL"):
                 badge = "❌" if scanner["packages"] else "✅"
-        kind = modes.get(primary[0]["execution"], "Sin definir") if primary else "Sin definir"
+        kind = modes.get(primary[0]["execution"], "Unclassified") if primary else "Unclassified"
         suite_types[key] = kind
         result, note = summarize_tests(primary)
         rating = ratings.get(cve, {})
-        severity = rating.get("value") or rating.get("reason", "Sin dato")
-        lines.append(f"| {cve} | {severity} | {kind} | {result} | {badge} | {note} |")
+        severity = rating.get("value") or rating.get("reason", "Unavailable")
+        component = "Server" if primary else "Unclassified"
+        lines.append(f"| {cve} | {severity} | {component} | {kind} | {result} | {badge} | {note} |")
         details.extend([f"\n### {cve}", ""])
         if scanner:
             details.append(f"- Trivy {badge} · {html.escape(scanner['message'][:500])}")
             for pkg in scanner.get("packages", []):
-                details.append(f"  - `{pkg['PkgName']}` · {pkg['InstalledVersion']} · corrección {pkg.get('FixedVersion') or 'sin dato'}")
+                details.append(f"  - `{pkg['PkgName']}` · {pkg['InstalledVersion']} · fixed version {pkg.get('FixedVersion') or 'unavailable'}")
         for test in primary:
             state = test["status"]
             invalid |= state == "NOT RUN"
@@ -130,17 +131,17 @@ def publish(directory):
             message = html.escape(test["message"].strip()[:500])
             details.append(f"- {mark} `{name}` {message}")
             for pkg in test.get("packages", []):
-                details.append(f"  - `{pkg['PkgName']}` · instalada `{pkg['InstalledVersion']}` · corrección `{pkg.get('FixedVersion') or 'sin dato'}`")
+                details.append(f"  - `{pkg['PkgName']}` · installed version `{pkg['InstalledVersion']}` · fixed version `{pkg.get('FixedVersion') or 'unavailable'}`")
             if test.get("observed") is not None:
-                details.append(f"  - Esperado: `{json.dumps(test['expected'], sort_keys=True)}` · Observado: `{json.dumps(test['observed'], sort_keys=True)}`")
+                details.append(f"  - Expected: `{json.dumps(test['expected'], sort_keys=True)}` · Observed: `{json.dumps(test['observed'], sort_keys=True)}`")
     if data.get("environments"):
-        lines += ["", "## Entornos de prueba", ""]
+        lines += ["", "## Test environments", ""]
         for setup, events in data["environments"].items():
             lines.append(f"**{setup}**")
             lines.extend(f"- {event}" for event in events)
             lines.append("")
     if invalid:
-        lines.append("\nEjecución incompleta. Revisá el diagnóstico del job.")
+        lines.append("\nRun incomplete. See the job log for details.")
     summary = "\n".join(lines + details) + "\n"
     (directory / "summary.md").write_text(summary)
     if os.getenv("GITHUB_STEP_SUMMARY"):
@@ -157,7 +158,7 @@ def publish(directory):
             result["labels"].append({"name": "suite", "value": f"{key[1]} · {suite_types[key]}"})
             result["labels"] = [label for label in result["labels"] if label["name"] != "arenaVariant"]
             if ratings.get(key[1], {}).get("value"):
-                result["labels"].append({"name": "tag", "value": "Severidad: " + ratings[key[1]]["value"]})
+                result["labels"].append({"name": "tag", "value": "Severity: " + ratings[key[1]]["value"]})
             result["parameters"] = [p for p in result.get("parameters", []) if p["name"] != "variant"]
             result["name"] = result["name"].removesuffix(f"[{key[0]}]")
             path.write_text(json.dumps(result))

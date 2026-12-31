@@ -330,9 +330,9 @@ def runtime(candidate_image, setup_name, request):
 
     try:
         services = execute(*compose, "config", "--services").splitlines()
-        event(f"Suites seleccionadas: {', '.join(suites)}")
+        event(f"Selected suites: {', '.join(suites)}")
         definition = str(overlay.relative_to(ROOT))
-        event(f"Iniciando Compose {project} · {definition} · servicios: {', '.join(services)}")
+        event(f"Starting Compose project {project} · {definition} · services: {', '.join(services)}")
         execute(*compose, "up", "-d")
         container = execute(*compose, "ps", "-q", "keycloak")
         address = execute(*compose, "port", "keycloak", "8080")
@@ -340,12 +340,12 @@ def runtime(candidate_image, setup_name, request):
             raise RuntimeError(f"Unexpected port mapping: {address}")
         base = "http://" + address
         wait_ready(base)
-        event("Keycloak respondió al chequeo de disponibilidad")
+        event("Keycloak passed the readiness check")
         mailbox = "http://" + execute(*compose, "port", "mailpit", "8025") if "mailpit" in services else None
         yield {**candidate_image, "url": base, "container": container, "mailbox": mailbox}
     finally:
         execute(*compose, "down", "-v", "--remove-orphans")
-        event("Entorno eliminado con sus volúmenes")
+        event("Environment and volumes removed")
 
 
 
@@ -413,7 +413,7 @@ def pytest_runtest_makereport(item, call):
         record.update(status="SKIPPED" if omitted else "INCONCLUSIVE", message=reason)
     elif rep.when == "call" and rep.passed:
         if record["supplemental"]:
-            record.update(status="PASS", message="Escaneo completado")
+            record.update(status="PASS", message="Scan completed")
         elif record["observed"] is None:
             record.update(status="ERROR", message="Test returned without providing its final observations")
         else:
