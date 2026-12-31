@@ -60,6 +60,7 @@ def pytest_configure(config):
             raise pytest.UsageError(f"{name} requires image or source")
     config.arena_variants = variants
     config.arena_cves = selected
+    config.arena_execution = {}
     config.arena_expectations = {}
     for cve in selected:
         path = ROOT / "cves" / cve / "cve.yaml"
@@ -67,6 +68,15 @@ def pytest_configure(config):
         expected = spec.get("expected_final") if isinstance(spec, dict) else None
         if not isinstance(expected, dict) or not expected:
             raise pytest.UsageError(f"{path} requires a nonempty expected_final mapping")
+        mode = spec.get("execution")
+        if mode not in ("source", "image", "runtime"):
+            raise pytest.UsageError(f"{path}: execution must be source, image, or runtime")
+        overlay = None
+        if "compose" in spec:
+            overlay = path.parent / "compose.yaml"
+            if mode != "runtime" or spec["compose"] != overlay.name or not overlay.is_file():
+                raise pytest.UsageError(f"{path}: compose must name a local compose.yaml for runtime")
+        config.arena_execution[cve] = (mode, overlay)
         for test_name, facts in expected.items():
             if not isinstance(facts, dict) or not facts or any(type(v) is not bool for v in facts.values()):
                 raise pytest.UsageError(f"{path}: {test_name} requires boolean final observations")
@@ -90,6 +100,16 @@ def pytest_collection_modifyitems(config, items):
         if ROOT / "cves" not in item.path.parents:
             continue
         cve = item.path.relative_to(ROOT / "cves").parts[0]
+        mode, _ = config.arena_execution[cve]
+        fixtures = {"source": "checkout", "image": "candidate_image", "runtime": "runtime"}
+        required = fixtures[mode]
+        if mode != "runtime" and "runtime" in item.fixturenames:
+            raise pytest.UsageError(f"{cve}: runtime fixture conflicts with execution: {mode}")
+        if mode == "source" and "candidate_image" in item.fixturenames:
+            raise pytest.UsageError(f"{cve}: image fixture conflicts with execution: source")
+        if required not in item.fixturenames and "observe_final" in item.fixturenames:
+            raise pytest.UsageError(f"{item.nodeid}: execution: {mode} requires fixture {required}")
+        item.add_marker(allure.label("execution", mode))
         name = item.callspec.params["variant"]
         item.add_marker(allure.parent_suite(name))
         item.add_marker(allure.suite(cve))
@@ -121,24 +141,40 @@ def checkout(target):
 
 
 @pytest.fixture(scope="session")
-def runtime(target, pytestconfig):
-    project = "arena-" + uuid.uuid4().hex
+def candidate_image(target):
     built = target.get("build", False)
-    image = project + ":local" if built else target.get("image")
+    image = "arena-" + uuid.uuid4().hex + ":local" if built else target.get("image")
     if not image:
-        pytest.skip("Runtime evidence requires an image or build: true")
-    env = dict(os.environ, ARENA_IMAGE=image)
-    compose = ["docker", "compose", "-f", str(ROOT / "compose.yaml"), "-p", project]
+        pytest.skip("Image evidence requires an image or build: true")
+    if built:
+        subprocess.run(["docker", "build", "-t", image, "-f", str(ROOT / "docker/Dockerfile"),
+                        str(target["source"])], check=True)
+    else:
+        probe = subprocess.run(["docker", "image", "inspect", image], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+        if probe.returncode:
+            subprocess.run(["docker", "pull", image], check=True)
+    try:
+        info = json.loads(subprocess.check_output(["docker", "image", "inspect", image], text=True))[0]
+        yield {"image": image, "image_id": info["Id"], "digests": info.get("RepoDigests") or []}
+    finally:
+        if built:
+            subprocess.run(["docker", "image", "rm", image], check=True)
 
-    reset = "CVE-2026-18963" in pytestconfig.arena_cves
-    if reset:
-        compose.extend(["-f", str(ROOT / "cves/CVE-2026-18963/compose.yaml")])
+
+@pytest.fixture(scope="module")
+def runtime(candidate_image, request):
+    project = "arena-" + uuid.uuid4().hex
+    env = dict(os.environ, ARENA_IMAGE=candidate_image["image"])
+    compose = ["docker", "compose", "-f", str(ROOT / "compose.yaml"), "-p", project]
+    cve = request.node.path.relative_to(ROOT / "cves").parts[0]
+    _, overlay = request.config.arena_execution[cve]
+    if overlay:
+        compose.extend(["-f", str(overlay)])
 
     def execute(*args):
         return subprocess.check_output(args, env=env, text=True).strip()
 
-    if built:
-        execute("docker", "build", "-t", image, "-f", str(ROOT / "docker/Dockerfile"), str(target["source"]))
     try:
         execute(*compose, "up", "-d")
         container = execute(*compose, "ps", "-q", "keycloak")
@@ -147,16 +183,12 @@ def runtime(target, pytestconfig):
             raise RuntimeError(f"Unexpected port mapping: {address}")
         base = "http://" + address
         wait_ready(base)
-        image_id = execute("docker", "inspect", "-f", "{{.Image}}", container)
-        mailbox = "http://" + execute(*compose, "port", "mailpit", "8025") if reset else None
-        yield {"mailbox": mailbox, "url": base, "container": container, "image": image, "image_id": image_id,
-               "digests": json.loads(execute("docker", "image", "inspect", "-f", "{{json .RepoDigests}}", image_id))}
+        services = execute(*compose, "config", "--services").splitlines()
+        mailbox = "http://" + execute(*compose, "port", "mailpit", "8025") if "mailpit" in services else None
+        yield {**candidate_image, "url": base, "container": container, "mailbox": mailbox}
     finally:
-        try:
-            execute(*compose, "down", "-v", "--remove-orphans")
-        finally:
-            if built:
-                execute("docker", "image", "rm", image)
+        execute(*compose, "down", "-v", "--remove-orphans")
+
 
 
 @pytest.fixture(autouse=True)
@@ -164,8 +196,8 @@ def evidence(request, variant, target):
     allure.dynamic.parameter("variant", variant)
     if target.get("image"):
         allure.dynamic.parameter("image", target["image"])
-    if "runtime" in request.fixturenames:
-        rt = request.getfixturevalue("runtime")
+    if "candidate_image" in request.fixturenames:
+        rt = request.getfixturevalue("candidate_image")
         allure.dynamic.parameter("image_id", rt["image_id"])
         allure.dynamic.parameter("digests", rt["digests"])
     source = target.get("source")
@@ -194,6 +226,7 @@ def pytest_collection_finish(session):
             session.config.arena_items[item.nodeid] = {
                 "variant": item.callspec.params["variant"], "expected": item.arena_expected, "observed": None,
                 "cve": item.path.relative_to(ROOT / "cves").parts[0],
+                "execution": session.config.arena_execution[item.path.relative_to(ROOT / "cves").parts[0]][0],
                 "name": item.name, "status": "NOT RUN", "message": "Test did not finish",
             }
 
