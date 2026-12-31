@@ -55,3 +55,5 @@ The Admin API runtime suite checks the built-in administrative client and its au
 ### Severity
 
 For CVE manifests, the report looks up Red Hat's general CVE severity in batches after pytest finishes. For custom manifests, set `severity: important` in the YAML. Accepted levels are low, moderate, important and critical (medium and high are accepted as aliases). The summary shows missing ratings and lookup failures explicitly. The artifact includes the severity source and value in `severity.json`.
+
+The report columns are **Control**, **Description**, **Severity**, **Component**, **Test Type**, **Result**, **Trivy**, and **Notes**. Set `description` in the suite YAML to describe the control in English. CVEs without a local description use the Red Hat advisory summary when available.

@@ -78,12 +78,15 @@ def pytest_configure(config):
     config.arena_maven = {}
     config.arena_partial = set()
     config.arena_custom_severity = {}
+    config.arena_descriptions = {}
     config.arena_environments = {}
     config.arena_execution = {}
     config.arena_expectations = {}
     for cve in selected:
         path = catalog[cve]
         spec = yaml.safe_load(path.read_text())
+        if isinstance(spec, dict) and isinstance(spec.get("description"), str):
+            config.arena_descriptions[cve] = spec["description"].strip()
         if not isinstance(spec, dict):
             raise pytest.UsageError(f"{path}: expected a YAML mapping")
         if not re.fullmatch(r"CVE-\d{4}-\d{4,}", cve):
@@ -426,6 +429,7 @@ def pytest_sessionfinish(session, exitstatus):
         records = list(getattr(session.config, "arena_items", {}).values())
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_text(json.dumps({"pytest_exit": int(exitstatus), "tests": records,
+                                         "descriptions": getattr(session.config, "arena_descriptions", {}),
                                          "custom_severity": getattr(session.config, "arena_custom_severity", {}),
                                          "environments": getattr(session.config, "arena_environments", {}),
                                          "targets": {name: {key: spec[key] for key in

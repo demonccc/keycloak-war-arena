@@ -66,9 +66,15 @@ def lookup_severity(suite_ids, custom):
                     if not isinstance(row, dict):
                         continue
                     name = row.get("CVE")
+                    if name not in batch:
+                        continue
+                    description = row.get("bugzilla_description")
+                    if isinstance(description, str):
+                        ratings[name]["description"] = description.strip()
                     level = str(row.get("severity", "")).capitalize()
-                    if name in batch and level in ("Low", "Moderate", "Important", "Critical"):
-                        ratings[name] = {"value": level, "source": "Red Hat"}
+                    if level in ("Low", "Moderate", "Important", "Critical"):
+                        ratings[name]["value"] = level
+                        ratings[name].pop("reason", None)
             except (requests.RequestException, ValueError) as exc:
                 for name in batch:
                     ratings[name]["reason"] = f"Severity lookup unavailable ({type(exc).__name__})"
@@ -95,8 +101,8 @@ def publish(directory):
         if target.get("build_result"):
             lines.append(f"Build: {target['build_result']}")
     lines.extend(["", "Trivy: ✅ no finding · ❌ finding reported · — not applicable · ⚠️ no result.",
-                  "", "| CVE / Control | Severity | Component | Test type | Result | Trivy | Notes |",
-                  "|---|---|---|---|:---:|:---:|---|"])
+                  "", "| Control | Description | Severity | Component | Test Type | Result | Trivy | Notes |",
+                  "|---|---|---|---|---|:---:|:---:|---|"])
     ratings = lookup_severity({name for _, name in groups}, data.get("custom_severity", {}))
     (directory / "severity.json").write_text(json.dumps(ratings, ensure_ascii=False, indent=2))
     details = []
@@ -117,7 +123,9 @@ def publish(directory):
         rating = ratings.get(cve, {})
         severity = rating.get("value") or rating.get("reason", "Unavailable")
         component = "Server" if primary else "Unclassified"
-        lines.append(f"| {cve} | {severity} | {component} | {kind} | {result} | {badge} | {note} |")
+        description = data.get("descriptions", {}).get(cve) or rating.get("description") or "Unavailable"
+        description = html.escape(" ".join(description.split())).replace("|", "&#124;")
+        lines.append(f"| {cve} | {description} | {severity} | {component} | {kind} | {result} | {badge} | {note} |")
         details.extend([f"\n### {cve}", ""])
         if scanner:
             details.append(f"- Trivy {badge} · {html.escape(scanner['message'][:500])}")
