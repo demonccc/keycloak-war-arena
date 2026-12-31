@@ -1,0 +1,68 @@
+name: Keycloak War Arena
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Docker image reference (registry/name:tag or @sha256 digest)
+        type: string
+      repository:
+        description: GitHub repository (owner/name or https://github.com/owner/name)
+        type: string
+      ref:
+        description: Optional branch, tag, or commit (defaults to the repository default branch)
+        type: string
+      tests:
+        description: Test manifest filename(s), comma-separated, or all
+        default: all
+        type: string
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Record requested configuration
+        run: mkdir -p reports && cp arena.yaml reports/requested.yaml
+      - name: Install pytest and report plugins
+        run: python -m pip install -r requirements.txt
+      - name: Resolve configured Keycloak variants
+        id: prepare
+        env:
+          ARENA_IMAGE_INPUT: ${{ inputs.image }}
+          ARENA_REPOSITORY_INPUT: ${{ inputs.repository }}
+          ARENA_REF_INPUT: ${{ inputs.ref }}
+          ARENA_TESTS: ${{ inputs.tests }}
+        run: python ci/prepare.py
+      - uses: actions/setup-java@v4
+        if: steps.prepare.outputs.compile_on_runner == 'true'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Run selected test suites
+        env:
+          ARENA_RECORDS: reports/records.json
+        run: |
+          rc=0
+          python -m pytest cves --arena-config=reports/config.yaml --alluredir=reports/allure-results --junitxml=reports/junit.xml || rc=$?
+          if [ "$rc" -gt 1 ]; then exit "$rc"; fi
+      - name: Summarize verdicts per variant and CVE
+        if: always()
+        run: python ci/report.py
+      - name: Render standalone HTML
+        if: always() && hashFiles('reports/allure-results/*-result.json') != ''
+        run: npx --yes --package=allure-commandline@2.34.1 allure generate --single-file reports/allure-results -o reports/html --clean
+      - name: Upload report and individual test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arena-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: reports/
+          if-no-files-found: error
+          retention-days: 30

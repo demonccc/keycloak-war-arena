@@ -1,0 +1,350 @@
+"""Collect CVE suites and provide a lazy runtime per candidate variant."""
+import json
+import os
+import re
+import subprocess
+import uuid
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import allure
+import pytest
+import yaml
+
+import time
+from urllib.error import URLError
+from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parent
+
+
+def wait_ready(base):
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        try:
+            with urlopen(base + "/realms/master/.well-known/openid-configuration", timeout=3) as response:
+                if json.load(response).get("issuer") == base + "/realms/master":
+                    return
+        except (URLError, OSError, ValueError):
+            pass
+        time.sleep(2)
+    raise RuntimeError("Keycloak discovery did not become ready within 180 seconds")
+
+
+def pytest_addoption(parser):
+    parser.addoption("--arena-config", default=str(ROOT / "arena.yaml"))
+
+
+def pytest_configure(config):
+    path = Path(config.getoption("--arena-config")).resolve()
+    cfg = yaml.safe_load(path.read_text())
+    catalog = {}
+    suites = ROOT / "cves"
+    for directory in sorted(suites.iterdir()):
+        if not directory.is_dir() or directory.name.startswith((".", "_")):
+            continue
+        manifests = [p for p in directory.glob("*.yaml") if p.name != "compose.yaml"]
+        if len(manifests) != 1:
+            raise pytest.UsageError(f"{directory}: expected one test manifest alongside optional compose.yaml")
+        manifest = manifests[0]
+        if manifest.stem in catalog:
+            raise pytest.UsageError(f"Duplicate test filename: {manifest.name}")
+        catalog[manifest.stem] = manifest
+    selection = cfg.get("tests", cfg.get("cves", "all"))
+    if selection == "all":
+        selected = list(catalog)
+    else:
+        tokens = selection.split(",") if isinstance(selection, str) else selection
+        if not isinstance(tokens, list) or not all(isinstance(t, str) for t in tokens):
+            raise pytest.UsageError("tests expects all or a list of manifest filenames")
+        selected = list(dict.fromkeys(t.strip().removesuffix(".yaml") for t in tokens))
+    if not selected or any(name not in catalog for name in selected):
+        choices = ", ".join(sorted(p.name for p in catalog.values()))
+        raise pytest.UsageError(f"Invalid test selection {selection!r}. Available files: {choices}")
+    variants = cfg["variants"]
+    if not isinstance(variants, dict) or not variants:
+        raise pytest.UsageError("At least one variant is required")
+    for name, spec in variants.items():
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or not isinstance(spec, dict):
+            raise pytest.UsageError("Invalid variant")
+        if "source" in spec:
+            spec["source"] = (path.parent / spec["source"]).resolve()
+        if not (spec.get("image") or spec.get("source")):
+            raise pytest.UsageError(f"{name} requires image or source")
+    config.arena_variants = variants
+    config.arena_suites = {catalog[name].parent.name: name for name in selected}
+    config.arena_scan_manifests = set()
+    config.arena_execution = {}
+    config.arena_expectations = {}
+    for cve in selected:
+        path = catalog[cve]
+        spec = yaml.safe_load(path.read_text())
+        expected = spec.get("expected_final") if isinstance(spec, dict) else None
+        if not isinstance(expected, dict) or not expected:
+            raise pytest.UsageError(f"{path} requires a nonempty expected_final mapping")
+        mode = spec.get("execution")
+        if mode not in ("source", "image", "runtime"):
+            raise pytest.UsageError(f"{path}: execution must be source, image, or runtime")
+        if spec.get("scanner") == "trivy":
+            if mode != "image":
+                raise pytest.UsageError(f"{path}: Trivy checks require image execution")
+            config.arena_scan_manifests.add(path)
+        overlay = None
+        if "compose" in spec:
+            overlay = path.parent / "compose.yaml"
+            if mode != "runtime" or spec["compose"] != overlay.name or not overlay.is_file():
+                raise pytest.UsageError(f"{path}: compose must name a local compose.yaml for runtime")
+        config.arena_execution[cve] = (mode, overlay)
+        for test_name, facts in expected.items():
+            if not isinstance(facts, dict) or not facts or any(type(v) is not bool for v in facts.values()):
+                raise pytest.UsageError(f"{path}: {test_name} requires boolean final observations")
+        config.arena_expectations[cve] = expected
+
+
+def pytest_ignore_collect(collection_path, config):
+    if collection_path.parent == ROOT / "cves" and collection_path.is_dir():
+        return collection_path.name not in config.arena_suites
+    return None
+
+
+class AdvisorySuite(pytest.Module):
+    def _getobj(self):
+        import arena_trivy
+        return arena_trivy
+
+
+def pytest_collect_file(file_path, parent):
+    if file_path in parent.config.arena_scan_manifests:
+        return AdvisorySuite.from_parent(parent, path=file_path)
+
+
+def pytest_generate_tests(metafunc):
+    if "variant" in metafunc.fixturenames:
+        metafunc.parametrize("variant", list(metafunc.config.arena_variants), scope="session")
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    seen = set()
+    for item in items:
+        if ROOT / "cves" not in item.path.parents:
+            continue
+        cve = config.arena_suites[item.path.relative_to(ROOT / "cves").parts[0]]
+        mode, _ = config.arena_execution[cve]
+        name = item.callspec.params["variant"]
+        if mode == "source" and not config.arena_variants[name].get("source"):
+            item.add_marker(pytest.mark.skip(reason="Source check skipped: only a container image was supplied"))
+        fixtures = {"source": "checkout", "image": "candidate_image", "runtime": "runtime"}
+        required = fixtures[mode]
+        if mode != "runtime" and "runtime" in item.fixturenames:
+            raise pytest.UsageError(f"{cve}: runtime fixture conflicts with execution: {mode}")
+        if mode == "source" and "candidate_image" in item.fixturenames:
+            raise pytest.UsageError(f"{cve}: image fixture conflicts with execution: source")
+        if required not in item.fixturenames and "observe_final" in item.fixturenames:
+            raise pytest.UsageError(f"{item.nodeid}: execution: {mode} requires fixture {required}")
+        item.add_marker(allure.label("execution", mode))
+        item.add_marker(allure.parent_suite(name))
+        item.add_marker(allure.suite(cve))
+        item.add_marker(allure.label("arenaCve", cve))
+        item.add_marker(allure.label("arenaVariant", name))
+        test_name = item.originalname
+        if test_name not in config.arena_expectations[cve]:
+            raise pytest.UsageError(f"{cve}: missing expected_final for {test_name}")
+        item.arena_expected = config.arena_expectations[cve][test_name]
+        seen.add((name, cve, test_name))
+    def phase(item):
+        if ROOT / "cves" not in item.path.parents:
+            return ("", 0)
+        cve = config.arena_suites[item.path.relative_to(ROOT / "cves").parts[0]]
+        return (item.callspec.params["variant"], {"source": 0, "image": 1, "runtime": 2}[config.arena_execution[cve][0]])
+    items.sort(key=phase)
+    expected = {(v, c, test) for v, target in config.arena_variants.items()
+                for c, tests in config.arena_expectations.items()
+                for test in tests}
+    if not expected:
+        raise pytest.UsageError("No selected CVE applies to the given input: source checks require repository and ref")
+    missing = expected - seen
+    if missing:
+        raise pytest.UsageError(f"Selected CVE suites collected no tests: {sorted(missing)}")
+
+
+@pytest.fixture(scope="session")
+def target(request, variant):
+    return request.config.arena_variants[variant]
+
+
+@pytest.fixture(scope="session")
+def checkout(target):
+    source = target.get("source")
+    if source is None:
+        pytest.skip("Source evidence requires a matching checkout")
+    if not source.is_dir():
+        raise RuntimeError(f"Configured source checkout is missing: {source}")
+    return source
+
+
+@pytest.fixture(scope="session")
+def candidate_image(target):
+    built = target.get("build", False)
+    image = "arena-" + uuid.uuid4().hex + ":local" if built else target.get("image")
+    if not image:
+        pytest.skip("Image evidence requires an image or build: true")
+    if built:
+        source = target["source"]
+        dockerfile = source / "Dockerfile"
+        try:
+            if dockerfile.is_file():
+                flags = ["-B", "-DskipTestsuite", "-DskipExamples", "-DskipTests"]
+                subprocess.run(["bash", "mvnw", *flags, "clean", "install"], cwd=source, check=True)
+                subprocess.run(["bash", "mvnw", *flags, "-f", "quarkus/pom.xml", "clean", "install"],
+                               cwd=source, check=True)
+            else:
+                dockerfile = ROOT / "docker/Dockerfile"
+            subprocess.run(["docker", "build", "-t", image, "-f", str(dockerfile), str(source)], check=True)
+        except (subprocess.CalledProcessError, OSError) as exc:
+            target["build_result"] = f"Image build failed: {exc}"
+            pytest.skip(target["build_result"])
+        target["build_result"] = "Image built successfully"
+    else:
+        probe = subprocess.run(["docker", "image", "inspect", image], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+        if probe.returncode:
+            subprocess.run(["docker", "pull", image], check=True)
+    try:
+        info = json.loads(subprocess.check_output(["docker", "image", "inspect", image], text=True))[0]
+        yield {"image": image, "image_id": info["Id"], "digests": info.get("RepoDigests") or []}
+    finally:
+        if built:
+            subprocess.run(["docker", "image", "rm", image], check=True)
+
+
+@pytest.fixture(scope="session")
+def trivy_findings(candidate_image, variant):
+    reports = Path(os.environ.get("ARENA_RECORDS", "reports/records.json")).resolve().parent
+    reports.mkdir(parents=True, exist_ok=True)
+    report = reports / f"trivy-{variant}.json"
+    with TemporaryDirectory() as directory:
+        archive = Path(directory) / "candidate.tar"
+        subprocess.run(["docker", "image", "save", "-o", str(archive), candidate_image["image_id"]], check=True)
+        with report.open("w") as stream:
+            subprocess.run(["docker", "run", "--rm", "-v", f"{archive}:/candidate.tar:ro",
+                            "-v", "arena-trivy-cache:/root/.cache/trivy",
+                            "ghcr.io/aquasecurity/trivy:0.69.3", "image", "--input", "/candidate.tar",
+                            "--scanners", "vuln", "--format", "json", "--no-progress"],
+                           stdout=stream, check=True)
+    scan = json.loads(report.read_text())
+    if not isinstance(scan.get("Results"), list):
+        raise RuntimeError("Trivy did not return a package analysis")
+    findings = {}
+    for result in scan["Results"]:
+        for advisory in result.get("Vulnerabilities") or []:
+            item = {key: advisory.get(key) for key in ("PkgName", "InstalledVersion", "FixedVersion", "Status")}
+            item["Target"] = result.get("Target")
+            findings.setdefault(advisory["VulnerabilityID"], []).append(item)
+    return findings
+
+
+@pytest.fixture(scope="module")
+def runtime(candidate_image, request):
+    project = "arena-" + uuid.uuid4().hex
+    env = dict(os.environ, ARENA_IMAGE=candidate_image["image"])
+    compose = ["docker", "compose", "-f", str(ROOT / "compose.yaml"), "-p", project]
+    cve = request.config.arena_suites[request.node.path.relative_to(ROOT / "cves").parts[0]]
+    _, overlay = request.config.arena_execution[cve]
+    if overlay:
+        compose.extend(["-f", str(overlay)])
+
+    def execute(*args):
+        return subprocess.check_output(args, env=env, text=True).strip()
+
+    try:
+        execute(*compose, "up", "-d")
+        container = execute(*compose, "ps", "-q", "keycloak")
+        address = execute(*compose, "port", "keycloak", "8080")
+        if not re.fullmatch(r"127\.0\.0\.1:\d+", address):
+            raise RuntimeError(f"Unexpected port mapping: {address}")
+        base = "http://" + address
+        wait_ready(base)
+        services = execute(*compose, "config", "--services").splitlines()
+        mailbox = "http://" + execute(*compose, "port", "mailpit", "8025") if "mailpit" in services else None
+        yield {**candidate_image, "url": base, "container": container, "mailbox": mailbox}
+    finally:
+        execute(*compose, "down", "-v", "--remove-orphans")
+
+
+
+@pytest.fixture(autouse=True)
+def evidence(request, variant, target):
+    allure.dynamic.parameter("variant", variant)
+    if target.get("image"):
+        allure.dynamic.parameter("image", target["image"])
+    suite = request.config.arena_suites.get(request.node.path.parent.name)
+    if suite and request.config.arena_execution[suite][0] in ("image", "runtime"):
+        rt = request.getfixturevalue("candidate_image")
+        allure.dynamic.parameter("image_id", rt["image_id"])
+        allure.dynamic.parameter("digests", rt["digests"])
+    source = target.get("source")
+    if source and (source / ".git").exists():
+        sha = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+        allure.dynamic.parameter("checkout_commit", sha)
+
+
+@pytest.fixture
+def observe_final(request):
+    def compare(**observed):
+        expected = request.node.arena_expected
+        request.node.arena_observed = observed
+        allure.attach(json.dumps({"expected": expected, "observed": observed}, indent=2),
+                      "Final result", allure.attachment_type.JSON)
+        if expected.keys() != observed.keys() or any(type(v) is not bool for v in observed.values()):
+            raise RuntimeError(f"Invalid observation fields: expected {expected}, observed {observed}")
+        assert expected == observed, f"Expected {expected}, observed {observed}"
+    return compare
+
+
+def pytest_collection_finish(session):
+    session.config.arena_items = {}
+    for item in session.items:
+        if ROOT / "cves" in item.path.parents:
+            suite = session.config.arena_suites[item.path.relative_to(ROOT / "cves").parts[0]]
+            session.config.arena_items[item.nodeid] = {
+                "variant": item.callspec.params["variant"], "expected": item.arena_expected, "observed": None,
+                "cve": suite,
+                "execution": session.config.arena_execution[suite][0],
+                "name": item.name, "status": "NOT RUN", "message": "Test did not finish",
+            }
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    rep = outcome.get_result()
+    record = item.config.arena_items.get(item.nodeid)
+    if record is None:
+        return
+    record["observed"] = getattr(item, "arena_observed", None)
+    if rep.failed:
+        assertion = call.excinfo and call.excinfo.errisinstance((AssertionError, pytest.fail.Exception))
+        status = "FAIL" if rep.when == "call" and assertion else "ERROR"
+        if record["status"] != "ERROR":
+            record.update(status=status, message=str(call.excinfo.value) if call.excinfo else str(rep.longrepr))
+    elif rep.skipped and record["status"] not in ("ERROR", "FAIL"):
+        reason = str(rep.longrepr[2]) if isinstance(rep.longrepr, tuple) else str(rep.longrepr)
+        omitted = "Source check skipped:" in reason or "Image build failed:" in reason
+        record.update(status="SKIPPED" if omitted else "INCONCLUSIVE", message=reason)
+    elif rep.when == "call" and rep.passed:
+        if record["observed"] is None:
+            record.update(status="ERROR", message="Test returned without providing its final observations")
+        else:
+            record.update(status="PASS", message=getattr(item, "arena_pass_message", "Final result matched"))
+
+
+def pytest_sessionfinish(session, exitstatus):
+    path = os.getenv("ARENA_RECORDS")
+    if path:
+        records = list(getattr(session.config, "arena_items", {}).values())
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(json.dumps({"pytest_exit": int(exitstatus), "tests": records,
+                                         "targets": {name: {key: spec[key] for key in
+                                             ("repository", "ref", "default_ref", "commit", "image", "ignored_image", "build_result")
+                                             if key in spec} for name, spec in getattr(session.config, "arena_variants", {}).items()}}, indent=2))
