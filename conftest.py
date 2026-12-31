@@ -74,7 +74,9 @@ def pytest_configure(config):
             raise pytest.UsageError(f"{name} requires image or source")
     config.arena_variants = variants
     config.arena_suites = {catalog[name].parent.name: name for name in selected}
-    config.arena_scan_manifests = set()
+    config.arena_manifest_checks = {}
+    config.arena_maven = {}
+    config.arena_partial = set()
     config.arena_environments = {}
     config.arena_execution = {}
     config.arena_expectations = {}
@@ -82,15 +84,33 @@ def pytest_configure(config):
         path = catalog[cve]
         spec = yaml.safe_load(path.read_text())
         expected = spec.get("expected_final") if isinstance(spec, dict) else None
-        if not isinstance(expected, dict) or not expected:
-            raise pytest.UsageError(f"{path} requires a nonempty expected_final mapping")
-        mode = spec.get("execution")
-        if mode not in ("source", "image", "runtime"):
-            raise pytest.UsageError(f"{path}: execution must be source, image, or runtime")
-        if spec.get("scanner") == "trivy":
-            if mode != "image":
-                raise pytest.UsageError(f"{path}: Trivy checks require image execution")
-            config.arena_scan_manifests.add(path)
+        if spec.get("coverage") == "partial":
+            config.arena_partial.add(cve)
+        pending = spec.get("coverage") == "pending"
+        checks = set()
+        if spec.get("trivy") is True:
+            checks.add("test_trivy_advisory")
+        if pending:
+            if expected or "execution" in spec or "maven" in spec or not checks:
+                raise pytest.UsageError(f"{path}: pending coverage must not declare an implemented control")
+            expected = {}
+            mode = "pending"
+        else:
+            if not isinstance(expected, dict) or not expected:
+                raise pytest.UsageError(f"{path} requires independent expected_final observations")
+            mode = spec.get("execution")
+            if mode not in ("source", "image", "runtime"):
+                raise pytest.UsageError(f"{path}: invalid execution mode")
+            if "test_trivy_advisory" in expected:
+                raise pytest.UsageError(f"{path}: Trivy is supplemental")
+        if "maven" in spec:
+            coordinates = spec["maven"]
+            if mode != "image" or not isinstance(coordinates, list) or not coordinates:
+                raise pytest.UsageError(f"{path}: Maven artifact checks require image execution and coordinates")
+            config.arena_maven[cve] = coordinates
+            checks.add("test_verified_maven_advisory")
+        if checks:
+            config.arena_manifest_checks[path] = checks
         setup = spec.get("setup")
         if mode == "runtime":
             if not isinstance(setup, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", setup):
@@ -118,9 +138,13 @@ class AdvisorySuite(pytest.Module):
         import arena_trivy
         return arena_trivy
 
+    def collect(self):
+        names = self.config.arena_manifest_checks[self.path]
+        return [item for item in super().collect() if item.originalname in names]
+
 
 def pytest_collect_file(file_path, parent):
-    if file_path in parent.config.arena_scan_manifests:
+    if file_path in parent.config.arena_manifest_checks:
         return AdvisorySuite.from_parent(parent, path=file_path)
 
 
@@ -148,6 +172,10 @@ def pytest_collection_modifyitems(config, items):
         cve = config.arena_suites[item.path.relative_to(ROOT / "cves").parts[0]]
         mode, _ = config.arena_execution[cve]
         name = item.callspec.params["variant"]
+        supplemental = item.originalname == "test_trivy_advisory" and isinstance(item.parent, AdvisorySuite)
+        item.arena_supplemental = supplemental
+        if supplemental:
+            mode = "image"
         if mode == "source" and not config.arena_variants[name].get("source"):
             item.add_marker(pytest.mark.skip(reason="Source check skipped: only a container image was supplied"))
         fixtures = {"source": "checkout", "image": "candidate_image", "runtime": "runtime"}
@@ -156,7 +184,7 @@ def pytest_collection_modifyitems(config, items):
             raise pytest.UsageError(f"{cve}: runtime fixture conflicts with execution: {mode}")
         if mode == "source" and "candidate_image" in item.fixturenames:
             raise pytest.UsageError(f"{cve}: image fixture conflicts with execution: source")
-        if required not in item.fixturenames and "observe_final" in item.fixturenames:
+        if required not in item.fixturenames or (not supplemental and "observe_final" not in item.fixturenames):
             raise pytest.UsageError(f"{item.nodeid}: execution: {mode} requires fixture {required}")
         item.add_marker(allure.label("execution", mode))
         item.add_marker(allure.parent_suite(name))
@@ -164,6 +192,9 @@ def pytest_collection_modifyitems(config, items):
         item.add_marker(allure.label("arenaCve", cve))
         item.add_marker(allure.label("arenaVariant", name))
         test_name = item.originalname
+        if supplemental:
+            item.arena_expected = None
+            continue
         if test_name not in config.arena_expectations[cve]:
             raise pytest.UsageError(f"{cve}: missing expected_final for {test_name}")
         item.arena_expected = config.arena_expectations[cve][test_name]
@@ -173,13 +204,13 @@ def pytest_collection_modifyitems(config, items):
             return ("", 0)
         cve = config.arena_suites[item.path.relative_to(ROOT / "cves").parts[0]]
         mode, setup = config.arena_execution[cve]
+        if item.arena_supplemental:
+            return (item.callspec.params["variant"], 1, "")
         return (item.callspec.params["variant"], {"source": 0, "image": 1, "runtime": 2}[mode], setup or "")
     items.sort(key=phase)
     expected = {(v, c, test) for v, target in config.arena_variants.items()
                 for c, tests in config.arena_expectations.items()
                 for test in tests}
-    if not expected:
-        raise pytest.UsageError("No selected CVE applies to the given input: source checks require repository and ref")
     missing = expected - seen
     if missing:
         raise pytest.UsageError(f"Selected CVE suites collected no tests: {sorted(missing)}")
@@ -233,6 +264,12 @@ def candidate_image(target):
     finally:
         if built:
             subprocess.run(["docker", "image", "rm", image], check=True)
+
+
+@pytest.fixture(scope="session")
+def jar_hashes(candidate_image):
+    from arena_artifacts import packaged_jar_hashes
+    return packaged_jar_hashes(candidate_image["image_id"])
 
 
 @pytest.fixture(scope="session")
@@ -308,7 +345,7 @@ def evidence(request, variant, target):
     if target.get("image"):
         allure.dynamic.parameter("image", target["image"])
     suite = request.config.arena_suites.get(request.node.path.parent.name)
-    if suite and request.config.arena_execution[suite][0] in ("image", "runtime"):
+    if "candidate_image" in request.fixturenames:
         rt = request.getfixturevalue("candidate_image")
         allure.dynamic.parameter("image_id", rt["image_id"])
         allure.dynamic.parameter("digests", rt["digests"])
@@ -338,7 +375,8 @@ def pytest_collection_finish(session):
             suite = session.config.arena_suites[item.path.relative_to(ROOT / "cves").parts[0]]
             session.config.arena_items[item.nodeid] = {
                 "variant": item.callspec.params["variant"], "expected": item.arena_expected, "observed": None,
-                "cve": suite,
+                "cve": suite, "supplemental": item.arena_supplemental,
+                "partial": suite in session.config.arena_partial,
                 "execution": session.config.arena_execution[suite][0],
                 "name": item.originalname, "status": "NOT RUN", "message": "Test did not finish",
             }
@@ -364,7 +402,9 @@ def pytest_runtest_makereport(item, call):
         omitted = "Source check skipped:" in reason or "Image build failed:" in reason
         record.update(status="SKIPPED" if omitted else "INCONCLUSIVE", message=reason)
     elif rep.when == "call" and rep.passed:
-        if record["observed"] is None:
+        if record["supplemental"]:
+            record.update(status="PASS", message="Escaneo completado")
+        elif record["observed"] is None:
             record.update(status="ERROR", message="Test returned without providing its final observations")
         else:
             record.update(status="PASS", message=getattr(item, "arena_pass_message", "Final result matched"))

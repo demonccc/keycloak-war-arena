@@ -10,11 +10,13 @@ MARK = {"PASS": "✅", "FAIL": "❌"}
 
 
 def impact(tests):
+    if not tests:
+        return "Sin determinar · falta prueba específica"
+    if any(test.get("partial") for test in tests):
+        return "Sin determinar · cobertura funcional parcial"
     states = {test["status"] for test in tests}
     for test in tests:
         if test["status"] == "FAIL" and test.get("observed") is not None:
-            if test.get("packages"):
-                return "❌ Afecta según el aviso del paquete"
             return "❌ Afecta según el control"
     if states == {"PASS"}:
         return "✅ No afecta según los controles ejecutados"
@@ -46,21 +48,35 @@ def publish(directory):
             lines.append(f"Imagen omitida por prioridad del repositorio: `{target['ignored_image']}`")
         if target.get("build_result"):
             lines.append(f"Build: {target['build_result']}")
-    lines.extend(["", "| CVE | Comprobación | Resultado del test | Afectación del CVE |",
-                  "|---|---|:---:|---|"])
+    lines.extend(["", "Trivy: ✅ sin hallazgo en el escaneo · ❌ reportado · — no aplica · ⚠️ sin resultado.",
+                  "", "| CVE | Comprobación | Resultado del test | Trivy | Afectación del CVE |",
+                  "|---|---|:---:|:---:|---|"])
     details = []
     verdicts = {}
     modes = {"image": "Imagen", "source": "Código", "runtime": "Keycloak en ejecución"}
     for key, tests in sorted(groups.items()):
         _, cve = key
-        verdicts[key] = impact(tests)
+        primary = [test for test in tests if not test.get("supplemental")]
+        scanner = next((test for test in tests if test.get("supplemental")), None)
+        badge = "—"
+        if scanner:
+            badge = "⚠️"
+            if "packages" in scanner and scanner["status"] in ("PASS", "FAIL"):
+                badge = "❌" if scanner["packages"] else "✅"
+        verdicts[key] = impact(primary)
         details.extend([f"\n### {cve}", ""])
-        for test in tests:
+        if scanner:
+            details.append(f"- Trivy {badge} · {html.escape(scanner['message'][:500])}")
+            for pkg in scanner.get("packages", []):
+                details.append(f"  - `{pkg['PkgName']}` · {pkg['InstalledVersion']} · corrección {pkg.get('FixedVersion') or 'sin dato'}")
+        if not primary:
+            lines.append(f"| {cve} | Prueba específica pendiente | | {badge} | {verdicts[key]} |")
+        for test in primary:
             state = test["status"]
             invalid |= state == "NOT RUN"
             name = test["name"].removesuffix(f"[{key[0]}]")
             mark = MARK.get(state, "")
-            lines.append(f"| {cve} | {modes.get(test.get('execution'), '')} · `{name}` | {mark} | {verdicts[key]} |")
+            lines.append(f"| {cve} | {modes.get(test.get('execution'), '')} · `{name}` | {mark} | {badge} | {verdicts[key]} |")
             message = html.escape(test["message"].strip()[:500])
             details.append(f"- {mark} `{name}` {message}")
             for pkg in test.get("packages", []):
