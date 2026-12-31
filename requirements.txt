@@ -1,3 +1,5 @@
 PyYAML>=6,<7
 pytest>=8.3,<10
 allure-pytest>=2.15,<3
+requests>=2.32,<3
+beautifulsoup4>=4.12,<5

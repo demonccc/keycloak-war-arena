@@ -106,7 +106,7 @@ def checkout(target):
 
 
 @pytest.fixture(scope="session")
-def runtime(target):
+def runtime(target, pytestconfig):
     project = "arena-" + uuid.uuid4().hex
     built = target.get("build", False)
     image = project + ":local" if built else target.get("image")
@@ -114,6 +114,10 @@ def runtime(target):
         pytest.skip("Runtime evidence requires an image or build: true")
     env = dict(os.environ, ARENA_IMAGE=image)
     compose = ["docker", "compose", "-f", str(ROOT / "compose.yaml"), "-p", project]
+
+    reset = "CVE-2026-18963" in pytestconfig.arena_cves
+    if reset:
+        compose.extend(["-f", str(ROOT / "cves/CVE-2026-18963/compose.yaml")])
 
     def execute(*args):
         return subprocess.check_output(args, env=env, text=True).strip()
@@ -129,7 +133,8 @@ def runtime(target):
         base = "http://" + address
         wait_ready(base)
         image_id = execute("docker", "inspect", "-f", "{{.Image}}", container)
-        yield {"url": base, "container": container, "image": image, "image_id": image_id,
+        mailbox = "http://" + execute(*compose, "port", "mailpit", "8025") if reset else None
+        yield {"mailbox": mailbox, "url": base, "container": container, "image": image, "image_id": image_id,
                "digests": json.loads(execute("docker", "image", "inspect", "-f", "{{json .RepoDigests}}", image_id))}
     finally:
         try:
