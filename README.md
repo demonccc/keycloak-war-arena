@@ -22,7 +22,7 @@ The catalog contains 91 CVE identifiers. The two existing suites retain their de
 
 ## Tests and verdicts
 
-Place each suite in its own directory under **cves/**. Give its YAML manifest a unique filename, for example `CVE-2026-18963.yaml` or `CUSTOM-SESSION-COOKIE-001.yaml`. The filename supplies the suite ID for selection and reports. Declare `execution` and `expected_final` in that file. Reserve `compose.yaml` for the optional runtime overlay. Pytest validates the mode during collection. The test's fixture provides the declared environment.
+Place each suite in its own directory under **cves/**. Give its YAML manifest a unique filename, for example `CVE-2026-18963.yaml` or `CUSTOM-SESSION-COOKIE-001.yaml`. The filename supplies the suite ID for selection and reports. Declare `execution` and `expected_final` in that file. Runtime manifests also declare a shared setup name. Pytest validates the mode during collection. The test's fixture provides the declared environment.
 
 | execution | Fixture | Evidence |
 |---|---|---|
@@ -30,9 +30,16 @@ Place each suite in its own directory under **cves/**. Give its YAML manifest a 
 | `image` | `candidate_image` | Files packaged in the selected container image |
 | `runtime` | `runtime` | Responses or state from a running Keycloak instance |
 
-The summary records Compose startup, the services and suite configuration used, Keycloak readiness, and volume removal. Each runtime module gets a fresh Compose project. Store its realm, seed data and services in the CVE directory. Image advisory checks share the immutable image scan. A blank test result means there was no pass/fail observation. The impact column explains missing evidence or inapplicable checks.
+Runtime suites select a setup in their manifest:
 
-A runtime suite can declare `compose: compose.yaml` to load the overlay in its CVE directory. Image inspections can use a short-lived container with its entrypoint overridden. Add pytest plugins in **requirements.txt** as needed.
+```yaml
+execution: runtime
+setup: password-recovery
+```
+
+Store the Compose overlay and seed data under `setups/<name>/`. The overlay is merged with the base Compose file at the repository root; relative volume paths start at that root. Within each candidate image, pytest groups the selected runtime tests by setup, starts Compose once for the group and waits for Keycloak readiness. Switching setups removes the previous project's containers and volumes. The report records the participating suites, services, readiness and cleanup. Tests in the same group share state: use independent test accounts or restore any shared data changed by a test. Choose a different setup when initial data or topology must be isolated.
+
+Source and image inspections do not request a runtime setup. Image inspections can use a short-lived container with its entrypoint overridden. Add pytest plugins in **requirements.txt** as needed.
 
 - CVE-2026-18963 is pending a functional regression check. It is reported as INCONCLUSIVE until coverage exists.
 - CVE-2026-54291 inventories the upstream pgJDBC JAR packaged in the image and checks the affected dependency range. Unrecognized builds require review.

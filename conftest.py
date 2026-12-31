@@ -3,6 +3,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -90,12 +91,16 @@ def pytest_configure(config):
             if mode != "image":
                 raise pytest.UsageError(f"{path}: Trivy checks require image execution")
             config.arena_scan_manifests.add(path)
-        overlay = None
-        if "compose" in spec:
-            overlay = path.parent / "compose.yaml"
-            if mode != "runtime" or spec["compose"] != overlay.name or not overlay.is_file():
-                raise pytest.UsageError(f"{path}: compose must name a local compose.yaml for runtime")
-        config.arena_execution[cve] = (mode, overlay)
+        setup = spec.get("setup")
+        if mode == "runtime":
+            if not isinstance(setup, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", setup):
+                raise pytest.UsageError(f"{path}: runtime suites must declare a valid setup name")
+            if not (ROOT / "setups" / setup / "compose.yaml").is_file():
+                raise pytest.UsageError(f"{path}: no compose.yaml for setup {setup}")
+            setup = sys.intern(setup)  # Share a session fixture key across independently parsed manifests.
+        elif "setup" in spec:
+            raise pytest.UsageError(f"{path}: setup applies only to runtime suites")
+        config.arena_execution[cve] = (mode, setup)
         for test_name, facts in expected.items():
             if not isinstance(facts, dict) or not facts or any(type(v) is not bool for v in facts.values()):
                 raise pytest.UsageError(f"{path}: {test_name} requires boolean final observations")
@@ -122,6 +127,16 @@ def pytest_collect_file(file_path, parent):
 def pytest_generate_tests(metafunc):
     if "variant" in metafunc.fixturenames:
         metafunc.parametrize("variant", list(metafunc.config.arena_variants), scope="session")
+    if "setup_name" in metafunc.fixturenames:
+        directory = metafunc.definition.path.parent.name
+        suite = metafunc.config.arena_suites[directory]
+        setup = metafunc.config.arena_execution[suite][1]
+        metafunc.parametrize("setup_name", [setup], indirect=True, scope="session")
+
+
+@pytest.fixture(scope="session")
+def setup_name(request):
+    return request.param
 
 
 @pytest.hookimpl(trylast=True)
@@ -157,7 +172,8 @@ def pytest_collection_modifyitems(config, items):
         if ROOT / "cves" not in item.path.parents:
             return ("", 0)
         cve = config.arena_suites[item.path.relative_to(ROOT / "cves").parts[0]]
-        return (item.callspec.params["variant"], {"source": 0, "image": 1, "runtime": 2}[config.arena_execution[cve][0]])
+        mode, setup = config.arena_execution[cve]
+        return (item.callspec.params["variant"], {"source": 0, "image": 1, "runtime": 2}[mode], setup or "")
     items.sort(key=phase)
     expected = {(v, c, test) for v, target in config.arena_variants.items()
                 for c, tests in config.arena_expectations.items()
@@ -245,29 +261,30 @@ def trivy_findings(candidate_image, variant):
     return findings
 
 
-@pytest.fixture(scope="module")
-def runtime(candidate_image, request):
+@pytest.fixture(scope="session")
+def runtime(candidate_image, setup_name, request):
     project = "arena-" + uuid.uuid4().hex
     env = dict(os.environ, ARENA_IMAGE=candidate_image["image"])
     compose = ["docker", "compose", "-f", str(ROOT / "compose.yaml"), "-p", project]
-    cve = request.config.arena_suites[request.node.path.relative_to(ROOT / "cves").parts[0]]
-    _, overlay = request.config.arena_execution[cve]
-    if overlay:
-        compose.extend(["-f", str(overlay)])
+    overlay = ROOT / "setups" / setup_name / "compose.yaml"
+    compose.extend(["-f", str(overlay)])
+    suites = sorted(cve for cve, (_, setup) in request.config.arena_execution.items()
+                    if setup == setup_name)
+    events = request.config.arena_environments.setdefault(setup_name, [])
 
-    events = request.config.arena_environments.setdefault(cve, [])
     def event(message):
         events.append(message)
         terminal = request.config.pluginmanager.getplugin("terminalreporter")
         if terminal:
-            terminal.write_line(f"[{cve}] {message}")
+            terminal.write_line(f"[{setup_name}] {message}")
 
     def execute(*args):
         return subprocess.check_output(args, env=env, text=True).strip()
 
     try:
         services = execute(*compose, "config", "--services").splitlines()
-        definition = str(overlay.relative_to(ROOT)) if overlay else "compose.yaml"
+        event(f"Suites seleccionadas: {', '.join(suites)}")
+        definition = str(overlay.relative_to(ROOT))
         event(f"Iniciando Compose {project} · {definition} · servicios: {', '.join(services)}")
         execute(*compose, "up", "-d")
         container = execute(*compose, "ps", "-q", "keycloak")

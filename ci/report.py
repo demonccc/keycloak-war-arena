@@ -69,8 +69,8 @@ def publish(directory):
                 details.append(f"  - Esperado: `{json.dumps(test['expected'], sort_keys=True)}` · Observado: `{json.dumps(test['observed'], sort_keys=True)}`")
     if data.get("environments"):
         lines += ["", "## Entornos de prueba", ""]
-        for cve, events in data["environments"].items():
-            lines.append(f"**{cve}**")
+        for setup, events in data["environments"].items():
+            lines.append(f"**{setup}**")
             lines.extend(f"- {event}" for event in events)
             lines.append("")
     if invalid:
