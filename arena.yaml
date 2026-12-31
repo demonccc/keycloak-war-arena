@@ -2,5 +2,3 @@ cves: all
 variants:
   community:
     image: quay.io/keycloak/keycloak:26.6.4
-    repository: keycloak/keycloak
-    ref: 26.6.4

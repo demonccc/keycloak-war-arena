@@ -94,13 +94,22 @@ def pytest_generate_tests(metafunc):
         metafunc.parametrize("variant", list(metafunc.config.arena_variants), scope="session")
 
 
+@pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
     seen = set()
+    excluded = []
+    selected = []
     for item in items:
         if ROOT / "cves" not in item.path.parents:
+            selected.append(item)
             continue
         cve = item.path.relative_to(ROOT / "cves").parts[0]
         mode, _ = config.arena_execution[cve]
+        name = item.callspec.params["variant"]
+        if mode == "source" and not config.arena_variants[name].get("source"):
+            excluded.append(item)
+            continue
+        selected.append(item)
         fixtures = {"source": "checkout", "image": "candidate_image", "runtime": "runtime"}
         required = fixtures[mode]
         if mode != "runtime" and "runtime" in item.fixturenames:
@@ -110,7 +119,6 @@ def pytest_collection_modifyitems(config, items):
         if required not in item.fixturenames and "observe_final" in item.fixturenames:
             raise pytest.UsageError(f"{item.nodeid}: execution: {mode} requires fixture {required}")
         item.add_marker(allure.label("execution", mode))
-        name = item.callspec.params["variant"]
         item.add_marker(allure.parent_suite(name))
         item.add_marker(allure.suite(cve))
         item.add_marker(allure.label("arenaCve", cve))
@@ -120,7 +128,21 @@ def pytest_collection_modifyitems(config, items):
             raise pytest.UsageError(f"{cve}: missing expected_final for {test_name}")
         item.arena_expected = config.arena_expectations[cve][test_name]
         seen.add((name, cve, test_name))
-    missing = {(v, c, test) for v in config.arena_variants for c, tests in config.arena_expectations.items() for test in tests} - seen
+    if excluded:
+        config.hook.pytest_deselected(items=excluded)
+    def phase(item):
+        if ROOT / "cves" not in item.path.parents:
+            return ("", 0)
+        cve = item.path.relative_to(ROOT / "cves").parts[0]
+        return (item.callspec.params["variant"], {"source": 0, "image": 1, "runtime": 2}[config.arena_execution[cve][0]])
+    items[:] = sorted(selected, key=phase)
+    expected = {(v, c, test) for v, target in config.arena_variants.items()
+                for c, tests in config.arena_expectations.items()
+                if config.arena_execution[c][0] != "source" or target.get("source")
+                for test in tests}
+    if not expected:
+        raise pytest.UsageError("No selected CVE applies to the given input: source checks require repository and ref")
+    missing = expected - seen
     if missing:
         raise pytest.UsageError(f"Selected CVE suites collected no tests: {sorted(missing)}")
 
@@ -147,8 +169,16 @@ def candidate_image(target):
     if not image:
         pytest.skip("Image evidence requires an image or build: true")
     if built:
-        subprocess.run(["docker", "build", "-t", image, "-f", str(ROOT / "docker/Dockerfile"),
-                        str(target["source"])], check=True)
+        source = target["source"]
+        dockerfile = source / "Dockerfile"
+        if dockerfile.is_file():
+            flags = ["-B", "-DskipTestsuite", "-DskipExamples", "-DskipTests"]
+            subprocess.run(["bash", "mvnw", *flags, "clean", "install"], cwd=source, check=True)
+            subprocess.run(["bash", "mvnw", *flags, "-f", "quarkus/pom.xml", "clean", "install"],
+                           cwd=source, check=True)
+        else:
+            dockerfile = ROOT / "docker/Dockerfile"
+        subprocess.run(["docker", "build", "-t", image, "-f", str(dockerfile), str(source)], check=True)
     else:
         probe = subprocess.run(["docker", "image", "inspect", image], stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL)

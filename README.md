@@ -4,18 +4,15 @@ GitHub Actions runs pytest on each branch push and on pull requests from forks. 
 
 ## Configure a run
 
-Edit **arena.yaml** on the Arena branch. Select all CVEs with `cves: all`, a single ID with `cves: CVE-2026-18963`, or a list. Each suite runs once per variant. Use any public registry image. Source evidence requires a matching GitHub repository and ref. For runtime tests against your fork, replace the image with `build: true` and supply its repository and ref. Example:
+In **Run workflow**, supply an image reference or a GitHub repository and ref (branch, tag, or SHA). Supplying any target input replaces the configured variants for that run. With all target fields empty the workflow uses **arena.yaml**. Select one CVE, a comma-separated list, or all.
 
-```yaml
-cves: [CVE-2026-18963, CVE-2026-54291]
-variants:
-  candidate:
-    repository: demonccc/keycloak
-    ref: your-backport-branch
-    build: true
-```
+| Input | Execution |
+|---|---|
+| Image | Run selected image inspections and runtime tests. Deselect source tests. |
+| Repository and ref | Run source tests first. When selected tests need an image, compile and build the checkout, then run image inspections and runtime tests against that build. |
+| Both | Use the repository and ref. |
 
-The workflow records the resolved source commit. Pytest starts the Compose project only for tests that request the runtime fixture. Image-only and source-only configurations are also supported. A missing type of evidence yields INCONCLUSIVE. Once the workflow is on the default branch, **Run workflow** also allows a CVE selection override.
+Repository builds use the root Dockerfile when present, with the checkout as build context and the Keycloak distribution compiled first. Otherwise the Arena Dockerfile compiles and packages the distribution in its build stage. Each variant shares its candidate image across the image and runtime suites. Requested and resolved inputs are included in the report artifact.
 
 ## Tests and verdicts
 
