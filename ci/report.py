@@ -9,24 +9,38 @@ from pathlib import Path
 MARK = {"PASS": "✅", "FAIL": "❌"}
 
 
-def impact(tests):
+def summarize_tests(tests):
     if not tests:
-        return "Sin determinar · falta prueba específica"
-    if any(test.get("partial") for test in tests):
-        return "Sin determinar · cobertura funcional parcial"
-    states = {test["status"] for test in tests}
+        return "", "Falta implementar el test propio"
+    passed = sum(t["status"] == "PASS" for t in tests)
+    failed = sum(t["status"] == "FAIL" for t in tests)
+    notes = []
     for test in tests:
-        if test["status"] == "FAIL" and test.get("observed") is not None:
-            return "❌ Afecta según el control"
-    if states == {"PASS"}:
-        return "✅ No afecta según los controles ejecutados"
-    if all("Source check skipped:" in t["message"] for t in tests):
-        return "No corresponde · requiere código"
-    if any("Image build failed:" in t["message"] for t in tests):
-        return "Sin evaluar · falló el build"
-    if "ERROR" in states:
-        return "Sin determinar · error de ejecución"
-    return "Sin determinar"
+        state, reason = test["status"], test["message"]
+        if state in MARK:
+            continue
+        if "Source check skipped:" in reason:
+            note = "Omitido: solo se recibió una imagen"
+        elif "Image build failed:" in reason:
+            note = "Omitido: falló el build"
+        elif "Pending functional coverage" in reason:
+            note = "Falta implementar el control de autorización"
+        elif state == "INCONCLUSIVE":
+            note = "Sin evidencia suficiente"
+        elif state == "ERROR":
+            note = "Error de ejecución"
+        else:
+            note = "No ejecutado"
+        if note not in notes:
+            notes.append(note)
+    if any(t.get("partial") for t in tests):
+        notes.append("Cobertura parcial")
+    if len(tests) == 1:
+        result = MARK.get(tests[0]["status"], "")
+    else:
+        result = " ".join(mark + " " + str(count) for mark, count in
+                          (("✅", passed), ("❌", failed)) if count)
+    return result, " · ".join(notes)
 
 
 def publish(directory):
@@ -49,11 +63,11 @@ def publish(directory):
         if target.get("build_result"):
             lines.append(f"Build: {target['build_result']}")
     lines.extend(["", "Trivy: ✅ sin hallazgo en el escaneo · ❌ reportado · — no aplica · ⚠️ sin resultado.",
-                  "", "| CVE | Comprobación | Resultado del test | Trivy | Afectación del CVE |",
+                  "", "| CVE | Tipo de test | Resultado del test | Trivy | Observación |",
                   "|---|---|:---:|:---:|---|"])
     details = []
-    verdicts = {}
-    modes = {"image": "Imagen", "source": "Código", "runtime": "Keycloak en ejecución"}
+    suite_types = {}
+    modes = {"image": "Imagen", "source": "Código", "runtime": "Runtime"}
     for key, tests in sorted(groups.items()):
         _, cve = key
         primary = [test for test in tests if not test.get("supplemental")]
@@ -63,20 +77,20 @@ def publish(directory):
             badge = "⚠️"
             if "packages" in scanner and scanner["status"] in ("PASS", "FAIL"):
                 badge = "❌" if scanner["packages"] else "✅"
-        verdicts[key] = impact(primary)
+        kind = modes.get(primary[0]["execution"], "Sin definir") if primary else "Sin definir"
+        suite_types[key] = kind
+        result, note = summarize_tests(primary)
+        lines.append(f"| {cve} | {kind} | {result} | {badge} | {note} |")
         details.extend([f"\n### {cve}", ""])
         if scanner:
             details.append(f"- Trivy {badge} · {html.escape(scanner['message'][:500])}")
             for pkg in scanner.get("packages", []):
                 details.append(f"  - `{pkg['PkgName']}` · {pkg['InstalledVersion']} · corrección {pkg.get('FixedVersion') or 'sin dato'}")
-        if not primary:
-            lines.append(f"| {cve} | Prueba específica pendiente | | {badge} | {verdicts[key]} |")
         for test in primary:
             state = test["status"]
             invalid |= state == "NOT RUN"
             name = test["name"].removesuffix(f"[{key[0]}]")
             mark = MARK.get(state, "")
-            lines.append(f"| {cve} | {modes.get(test.get('execution'), '')} · `{name}` | {mark} | {badge} | {verdicts[key]} |")
             message = html.escape(test["message"].strip()[:500])
             details.append(f"- {mark} `{name}` {message}")
             for pkg in test.get("packages", []):
@@ -102,9 +116,9 @@ def publish(directory):
         labels = result["labels"]
         values = {label["name"]: label["value"] for label in labels}
         key = values.get("arenaVariant"), values.get("arenaCve")
-        if key in verdicts:
+        if key in suite_types:
             result["labels"] = [label for label in labels if label["name"] not in ("suite", "parentSuite")]
-            result["labels"].append({"name": "suite", "value": f"{key[1]} · {verdicts[key]}"})
+            result["labels"].append({"name": "suite", "value": f"{key[1]} · {suite_types[key]}"})
             result["labels"] = [label for label in result["labels"] if label["name"] != "arenaVariant"]
             result["parameters"] = [p for p in result.get("parameters", []) if p["name"] != "variant"]
             result["name"] = result["name"].removesuffix(f"[{key[0]}]")
