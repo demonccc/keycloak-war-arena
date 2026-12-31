@@ -1,10 +1,10 @@
 # Keycloak War Arena
 
-GitHub Actions runs pytest on each branch push and on pull requests from forks. Open **Actions → Keycloak War Arena → run → Artifacts** and download **arena-RUN_ID-attempt-N**. Extract the ZIP and open **html/index.html**. In **Suites**, select the variant and CVE to inspect each test. The run summary and the artifact's **summary.md** also list each verdict and its reason. The artifact includes JUnit XML, raw Allure results, test records, and the requested and resolved configurations. Retention is 30 days.
+Start the Arena manually with **Actions → Keycloak War Arena → Run workflow**. Open **Actions → Keycloak War Arena → run → Artifacts** and download **arena-RUN_ID-attempt-N**. Extract the ZIP and open **html/index.html**. In **Suites**, select the variant and CVE to inspect each test. The run summary and the artifact's **summary.md** also list each verdict and its reason. The artifact includes JUnit XML, raw Allure results, test records, and the requested and resolved configurations. Retention is 30 days.
 
 ## Configure a run
 
-In **Run workflow**, supply an image reference or a GitHub repository and ref (branch, tag, or SHA). Supplying any target input replaces the configured variants for that run. With all target fields empty the workflow uses **arena.yaml**. Set **tests** to `all`, one manifest filename, or a comma-separated list such as `CVE-2026-18963.yaml, CVE-2026-54291.yaml`. The `.yaml` extension is optional. Each selected file runs its entire suite.
+In **Run workflow**, supply an image reference or a GitHub repository and ref (branch, tag, or SHA). Supply the target for each run. Set **tests** to `all`, one manifest filename, or a comma-separated list such as `CVE-2026-18963.yaml, CVE-2026-54291.yaml`. The `.yaml` extension is optional. Each selected file runs its entire suite.
 
 | Input | Execution |
 |---|---|
@@ -15,6 +15,10 @@ In **Run workflow**, supply an image reference or a GitHub repository and ref (b
 An empty ref resolves to the repository’s default branch. The summary identifies default or requested ref and the exact commit. A failed compilation or image build skips all dependent checks and preserves earlier source results.
 
 Repository builds use the root Dockerfile when present, with the checkout as build context and the Keycloak distribution compiled first. Otherwise the Arena Dockerfile compiles and packages the distribution in its build stage. Each variant shares its candidate image across the image and runtime suites. Requested and resolved inputs are included in the report artifact.
+
+## Catalog coverage
+
+The catalog contains 91 CVE identifiers. The two existing suites retain their dedicated checks. The remaining manifests select an image advisory check backed by a single Trivy scan per candidate. Each matching advisory is a FAIL with package evidence. An absent advisory is INCONCLUSIVE: registry coverage, package identification and custom backports require independent evidence. The artifact contains the scanner's JSON. No target version or expected scan result is inferred from a prior run.
 
 ## Tests and verdicts
 

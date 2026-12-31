@@ -5,6 +5,7 @@ import re
 import subprocess
 import uuid
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import allure
 import pytest
@@ -72,6 +73,7 @@ def pytest_configure(config):
             raise pytest.UsageError(f"{name} requires image or source")
     config.arena_variants = variants
     config.arena_suites = {catalog[name].parent.name: name for name in selected}
+    config.arena_scan_manifests = set()
     config.arena_execution = {}
     config.arena_expectations = {}
     for cve in selected:
@@ -83,6 +85,10 @@ def pytest_configure(config):
         mode = spec.get("execution")
         if mode not in ("source", "image", "runtime"):
             raise pytest.UsageError(f"{path}: execution must be source, image, or runtime")
+        if spec.get("scanner") == "trivy":
+            if mode != "image":
+                raise pytest.UsageError(f"{path}: Trivy checks require image execution")
+            config.arena_scan_manifests.add(path)
         overlay = None
         if "compose" in spec:
             overlay = path.parent / "compose.yaml"
@@ -99,6 +105,17 @@ def pytest_ignore_collect(collection_path, config):
     if collection_path.parent == ROOT / "cves" and collection_path.is_dir():
         return collection_path.name not in config.arena_suites
     return None
+
+
+class AdvisorySuite(pytest.Module):
+    def _getobj(self):
+        import arena_trivy
+        return arena_trivy
+
+
+def pytest_collect_file(file_path, parent):
+    if file_path in parent.config.arena_scan_manifests:
+        return AdvisorySuite.from_parent(parent, path=file_path)
 
 
 def pytest_generate_tests(metafunc):
@@ -199,6 +216,32 @@ def candidate_image(target):
     finally:
         if built:
             subprocess.run(["docker", "image", "rm", image], check=True)
+
+
+@pytest.fixture(scope="session")
+def trivy_findings(candidate_image, variant):
+    reports = Path(os.environ.get("ARENA_RECORDS", "reports/records.json")).resolve().parent
+    reports.mkdir(parents=True, exist_ok=True)
+    report = reports / f"trivy-{variant}.json"
+    with TemporaryDirectory() as directory:
+        archive = Path(directory) / "candidate.tar"
+        subprocess.run(["docker", "image", "save", "-o", str(archive), candidate_image["image_id"]], check=True)
+        with report.open("w") as stream:
+            subprocess.run(["docker", "run", "--rm", "-v", f"{archive}:/candidate.tar:ro",
+                            "-v", "arena-trivy-cache:/root/.cache/trivy",
+                            "ghcr.io/aquasecurity/trivy:0.69.3", "image", "--input", "/candidate.tar",
+                            "--scanners", "vuln", "--format", "json", "--no-progress"],
+                           stdout=stream, check=True)
+    scan = json.loads(report.read_text())
+    if not isinstance(scan.get("Results"), list):
+        raise RuntimeError("Trivy did not return a package analysis")
+    findings = {}
+    for result in scan["Results"]:
+        for advisory in result.get("Vulnerabilities") or []:
+            item = {key: advisory.get(key) for key in ("PkgName", "InstalledVersion", "FixedVersion", "Status")}
+            item["Target"] = result.get("Target")
+            findings.setdefault(advisory["VulnerabilityID"], []).append(item)
+    return findings
 
 
 @pytest.fixture(scope="module")

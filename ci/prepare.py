@@ -15,8 +15,9 @@ if selection:
 inputs = {name: os.environ.get(env, "").strip() for name, env in (
     ("image", "ARENA_IMAGE_INPUT"), ("repository", "ARENA_REPOSITORY_INPUT"), ("ref", "ARENA_REF_INPUT")
 )}
-if any(inputs.values()):
-    cfg["variants"] = {"candidate": {key: value for key, value in inputs.items() if value}}
+if not inputs["repository"] and not inputs["image"]:
+    raise ValueError("Supply a repository or an image when starting the workflow")
+cfg["variants"] = {"candidate": {key: value for key, value in inputs.items() if value}}
 (reports / "requested.yaml").write_text(yaml.safe_dump(cfg))
 compile_on_runner = False
 for name, spec in cfg["variants"].items():
