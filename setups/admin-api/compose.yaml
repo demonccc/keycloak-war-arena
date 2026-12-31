@@ -1,0 +1,5 @@
+services:
+  keycloak:
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: arena-admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: arena-local-admin
