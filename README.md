@@ -24,6 +24,8 @@ Java image checks compare the SHA-256 of packaged JAR bytes against the correspo
 
 ## Tests and verdicts
 
+The Arena owns the regression tests used for CVE verdicts. Keep each scenario’s pytest code next to its manifest under `cves/<suite>/`, with reusable checks and fixtures versioned in this repository. Use the same Arena revision to compare different Keycloak releases. Each manifest names the Arena checks in `expected_final`. Upstream tests can inform the expected behavior; the run remains independent of upstream JUnit class names, methods and Maven test modules. The Arena invokes Maven to build the candidate distribution. A Maven build result alone cannot satisfy a regression check.
+
 Place each suite in its own directory under **cves/**. Give its YAML manifest a unique filename, for example `CVE-2026-18963.yaml` or `CUSTOM-SESSION-COOKIE-001.yaml`. The filename supplies the suite ID for selection and reports. Declare `execution` and `expected_final` in that file. Runtime manifests also declare a shared setup name. Pytest validates the mode during collection. The test's fixture provides the declared environment.
 
 | execution | Fixture | Evidence |
