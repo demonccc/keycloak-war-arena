@@ -37,17 +37,29 @@ def pytest_addoption(parser):
 def pytest_configure(config):
     path = Path(config.getoption("--arena-config")).resolve()
     cfg = yaml.safe_load(path.read_text())
-    catalog = sorted(p.name for p in (ROOT / "cves").iterdir()
-                     if p.is_dir() and re.fullmatch(r"CVE-\d{4}-\d+", p.name))
-    selected = cfg["cves"]
-    if selected == "all":
-        selected = catalog
-    elif isinstance(selected, str):
-        selected = [selected]
-    if not isinstance(selected, list) or not selected or any(c not in catalog for c in selected):
-        raise pytest.UsageError(f"Select one or more known CVEs: {catalog}")
-    if len(selected) != len(set(selected)):
-        raise pytest.UsageError("Duplicate CVE ID")
+    catalog = {}
+    suites = ROOT / "cves"
+    for directory in sorted(suites.iterdir()):
+        if not directory.is_dir() or directory.name.startswith((".", "_")):
+            continue
+        manifests = [p for p in directory.glob("*.yaml") if p.name != "compose.yaml"]
+        if len(manifests) != 1:
+            raise pytest.UsageError(f"{directory}: expected one test manifest alongside optional compose.yaml")
+        manifest = manifests[0]
+        if manifest.stem in catalog:
+            raise pytest.UsageError(f"Duplicate test filename: {manifest.name}")
+        catalog[manifest.stem] = manifest
+    selection = cfg.get("tests", cfg.get("cves", "all"))
+    if selection == "all":
+        selected = list(catalog)
+    else:
+        tokens = selection.split(",") if isinstance(selection, str) else selection
+        if not isinstance(tokens, list) or not all(isinstance(t, str) for t in tokens):
+            raise pytest.UsageError("tests expects all or a list of manifest filenames")
+        selected = list(dict.fromkeys(t.strip().removesuffix(".yaml") for t in tokens))
+    if not selected or any(name not in catalog for name in selected):
+        choices = ", ".join(sorted(p.name for p in catalog.values()))
+        raise pytest.UsageError(f"Invalid test selection {selection!r}. Available files: {choices}")
     variants = cfg["variants"]
     if not isinstance(variants, dict) or not variants:
         raise pytest.UsageError("At least one variant is required")
@@ -59,11 +71,11 @@ def pytest_configure(config):
         if not (spec.get("image") or spec.get("source")):
             raise pytest.UsageError(f"{name} requires image or source")
     config.arena_variants = variants
-    config.arena_cves = selected
+    config.arena_suites = {catalog[name].parent.name: name for name in selected}
     config.arena_execution = {}
     config.arena_expectations = {}
     for cve in selected:
-        path = ROOT / "cves" / cve / "cve.yaml"
+        path = catalog[cve]
         spec = yaml.safe_load(path.read_text())
         expected = spec.get("expected_final") if isinstance(spec, dict) else None
         if not isinstance(expected, dict) or not expected:
@@ -84,8 +96,8 @@ def pytest_configure(config):
 
 
 def pytest_ignore_collect(collection_path, config):
-    if collection_path.parent == ROOT / "cves" and collection_path.name.startswith("CVE-"):
-        return collection_path.name not in config.arena_cves
+    if collection_path.parent == ROOT / "cves" and collection_path.is_dir():
+        return collection_path.name not in config.arena_suites
     return None
 
 
@@ -103,7 +115,7 @@ def pytest_collection_modifyitems(config, items):
         if ROOT / "cves" not in item.path.parents:
             selected.append(item)
             continue
-        cve = item.path.relative_to(ROOT / "cves").parts[0]
+        cve = config.arena_suites[item.path.relative_to(ROOT / "cves").parts[0]]
         mode, _ = config.arena_execution[cve]
         name = item.callspec.params["variant"]
         if mode == "source" and not config.arena_variants[name].get("source"):
@@ -133,7 +145,7 @@ def pytest_collection_modifyitems(config, items):
     def phase(item):
         if ROOT / "cves" not in item.path.parents:
             return ("", 0)
-        cve = item.path.relative_to(ROOT / "cves").parts[0]
+        cve = config.arena_suites[item.path.relative_to(ROOT / "cves").parts[0]]
         return (item.callspec.params["variant"], {"source": 0, "image": 1, "runtime": 2}[config.arena_execution[cve][0]])
     items[:] = sorted(selected, key=phase)
     expected = {(v, c, test) for v, target in config.arena_variants.items()
@@ -197,7 +209,7 @@ def runtime(candidate_image, request):
     project = "arena-" + uuid.uuid4().hex
     env = dict(os.environ, ARENA_IMAGE=candidate_image["image"])
     compose = ["docker", "compose", "-f", str(ROOT / "compose.yaml"), "-p", project]
-    cve = request.node.path.relative_to(ROOT / "cves").parts[0]
+    cve = request.config.arena_suites[request.node.path.relative_to(ROOT / "cves").parts[0]]
     _, overlay = request.config.arena_execution[cve]
     if overlay:
         compose.extend(["-f", str(overlay)])
@@ -253,10 +265,11 @@ def pytest_collection_finish(session):
     session.config.arena_items = {}
     for item in session.items:
         if ROOT / "cves" in item.path.parents:
+            suite = session.config.arena_suites[item.path.relative_to(ROOT / "cves").parts[0]]
             session.config.arena_items[item.nodeid] = {
                 "variant": item.callspec.params["variant"], "expected": item.arena_expected, "observed": None,
-                "cve": item.path.relative_to(ROOT / "cves").parts[0],
-                "execution": session.config.arena_execution[item.path.relative_to(ROOT / "cves").parts[0]][0],
+                "cve": suite,
+                "execution": session.config.arena_execution[suite][0],
                 "name": item.name, "status": "NOT RUN", "message": "Test did not finish",
             }
 

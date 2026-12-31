@@ -9,9 +9,9 @@ import yaml
 reports = Path("reports")
 reports.mkdir(exist_ok=True)
 cfg = yaml.safe_load(Path("arena.yaml").read_text())
-selection = os.environ.get("ARENA_CVES", "").strip()
+selection = os.environ.get("ARENA_TESTS", "").strip()
 if selection:
-    cfg["cves"] = "all" if selection == "all" else [s.strip() for s in selection.split(",")]
+    cfg["tests"] = selection
 inputs = {name: os.environ.get(env, "").strip() for name, env in (
     ("image", "ARENA_IMAGE_INPUT"), ("repository", "ARENA_REPOSITORY_INPUT"), ("ref", "ARENA_REF_INPUT")
 )}

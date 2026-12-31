@@ -4,7 +4,7 @@ GitHub Actions runs pytest on each branch push and on pull requests from forks. 
 
 ## Configure a run
 
-In **Run workflow**, supply an image reference or a GitHub repository and ref (branch, tag, or SHA). Supplying any target input replaces the configured variants for that run. With all target fields empty the workflow uses **arena.yaml**. Select one CVE, a comma-separated list, or all.
+In **Run workflow**, supply an image reference or a GitHub repository and ref (branch, tag, or SHA). Supplying any target input replaces the configured variants for that run. With all target fields empty the workflow uses **arena.yaml**. Set **tests** to `all`, one manifest filename, or a comma-separated list such as `CVE-2026-18963.yaml, CVE-2026-54291.yaml`. The `.yaml` extension is optional. Each selected file runs its entire suite.
 
 | Input | Execution |
 |---|---|
@@ -16,7 +16,7 @@ Repository builds use the root Dockerfile when present, with the checkout as bui
 
 ## Tests and verdicts
 
-Place pytest tests and their evidence files under **cves/CVE-ID/**. Declare `execution` in each **cve.yaml**, alongside `expected_final`. Pytest validates the mode during collection. The test's fixture provides the declared environment.
+Place each suite in its own directory under **cves/**. Give its YAML manifest a unique filename, for example `CVE-2026-18963.yaml` or `CUSTOM-SESSION-COOKIE-001.yaml`. The filename supplies the suite ID for selection and reports. Declare `execution` and `expected_final` in that file. Reserve `compose.yaml` for the optional runtime overlay. Pytest validates the mode during collection. The test's fixture provides the declared environment.
 
 | execution | Fixture | Evidence |
 |---|---|---|

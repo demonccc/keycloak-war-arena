@@ -1,4 +1,4 @@
-cves: all
+tests: all
 variants:
   community:
     image: quay.io/keycloak/keycloak:26.6.4

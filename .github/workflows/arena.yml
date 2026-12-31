@@ -15,8 +15,9 @@ on:
       ref:
         description: Branch, tag, or commit of the Keycloak repository
         type: string
-      cves:
-        description: Optional CVE ID, comma-separated IDs, or all (default uses arena.yaml)
+      tests:
+        description: Test manifest filename(s), comma-separated, or all
+        default: all
         type: string
 permissions:
   contents: read
@@ -42,14 +43,14 @@ jobs:
           ARENA_IMAGE_INPUT: ${{ inputs.image }}
           ARENA_REPOSITORY_INPUT: ${{ inputs.repository }}
           ARENA_REF_INPUT: ${{ inputs.ref }}
-          ARENA_CVES: ${{ inputs.cves }}
+          ARENA_TESTS: ${{ inputs.tests }}
         run: python ci/prepare.py
       - uses: actions/setup-java@v4
         if: steps.prepare.outputs.compile_on_runner == 'true'
         with:
           distribution: temurin
           java-version: '21'
-      - name: Run selected CVE suites
+      - name: Run selected test suites
         env:
           ARENA_RECORDS: reports/records.json
         run: |
