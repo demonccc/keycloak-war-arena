@@ -6,7 +6,7 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-PRIORITY = ["ERROR", "NOT RUN", "FAIL", "INCONCLUSIVE", "PASS"]
+PRIORITY = ["FAIL", "ERROR", "NOT RUN", "INCONCLUSIVE", "PASS"]
 
 
 def publish(directory):
@@ -32,6 +32,10 @@ def publish(directory):
         invalid = True
     if invalid:
         lines.append("\n**Incomplete execution.** Inspect the job log and test diagnostics.")
+    for test in data["tests"]:
+        details.extend([f"\n**{test['variant']} / {test['cve']} / {test['name']}**",
+                        f"- Expected: `{json.dumps(test['expected'], sort_keys=True)}`",
+                        f"- Observed: `{json.dumps(test['observed'], sort_keys=True)}`"])
     summary = "\n".join(lines + details) + "\n"
     (directory / "summary.md").write_text(summary)
     if os.getenv("GITHUB_STEP_SUMMARY"):

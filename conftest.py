@@ -60,6 +60,17 @@ def pytest_configure(config):
             raise pytest.UsageError(f"{name} requires image or source")
     config.arena_variants = variants
     config.arena_cves = selected
+    config.arena_expectations = {}
+    for cve in selected:
+        path = ROOT / "cves" / cve / "cve.yaml"
+        spec = yaml.safe_load(path.read_text())
+        expected = spec.get("expected_final") if isinstance(spec, dict) else None
+        if not isinstance(expected, dict) or not expected:
+            raise pytest.UsageError(f"{path} requires a nonempty expected_final mapping")
+        for test_name, facts in expected.items():
+            if not isinstance(facts, dict) or not facts or any(type(v) is not bool for v in facts.values()):
+                raise pytest.UsageError(f"{path}: {test_name} requires boolean final observations")
+        config.arena_expectations[cve] = expected
 
 
 def pytest_ignore_collect(collection_path, config):
@@ -84,8 +95,12 @@ def pytest_collection_modifyitems(config, items):
         item.add_marker(allure.suite(cve))
         item.add_marker(allure.label("arenaCve", cve))
         item.add_marker(allure.label("arenaVariant", name))
-        seen.add((name, cve))
-    missing = {(v,c) for v in config.arena_variants for c in config.arena_cves} - seen
+        test_name = item.originalname
+        if test_name not in config.arena_expectations[cve]:
+            raise pytest.UsageError(f"{cve}: missing expected_final for {test_name}")
+        item.arena_expected = config.arena_expectations[cve][test_name]
+        seen.add((name, cve, test_name))
+    missing = {(v, c, test) for v in config.arena_variants for c, tests in config.arena_expectations.items() for test in tests} - seen
     if missing:
         raise pytest.UsageError(f"Selected CVE suites collected no tests: {sorted(missing)}")
 
@@ -159,12 +174,25 @@ def evidence(request, variant, target):
         allure.dynamic.parameter("checkout_commit", sha)
 
 
+@pytest.fixture
+def observe_final(request):
+    def compare(**observed):
+        expected = request.node.arena_expected
+        request.node.arena_observed = observed
+        allure.attach(json.dumps({"expected": expected, "observed": observed}, indent=2),
+                      "Final result", allure.attachment_type.JSON)
+        if expected.keys() != observed.keys() or any(type(v) is not bool for v in observed.values()):
+            raise RuntimeError(f"Invalid observation fields: expected {expected}, observed {observed}")
+        assert expected == observed, f"Expected {expected}, observed {observed}"
+    return compare
+
+
 def pytest_collection_finish(session):
     session.config.arena_items = {}
     for item in session.items:
         if ROOT / "cves" in item.path.parents:
             session.config.arena_items[item.nodeid] = {
-                "variant": item.callspec.params["variant"],
+                "variant": item.callspec.params["variant"], "expected": item.arena_expected, "observed": None,
                 "cve": item.path.relative_to(ROOT / "cves").parts[0],
                 "name": item.name, "status": "NOT RUN", "message": "Test did not finish",
             }
@@ -177,6 +205,7 @@ def pytest_runtest_makereport(item, call):
     record = item.config.arena_items.get(item.nodeid)
     if record is None:
         return
+    record["observed"] = getattr(item, "arena_observed", None)
     if rep.failed:
         assertion = call.excinfo and call.excinfo.errisinstance((AssertionError, pytest.fail.Exception))
         status = "FAIL" if rep.when == "call" and assertion else "ERROR"
@@ -185,7 +214,10 @@ def pytest_runtest_makereport(item, call):
     elif rep.skipped and record["status"] not in ("ERROR", "FAIL"):
         record.update(status="INCONCLUSIVE", message=str(rep.longrepr))
     elif rep.when == "call" and rep.passed:
-        record.update(status="PASS", message=getattr(item, "arena_pass_message", "All assertions passed"))
+        if record["observed"] is None:
+            record.update(status="ERROR", message="Test returned without providing its final observations")
+        else:
+            record.update(status="PASS", message=getattr(item, "arena_pass_message", "Final result matched"))
 
 
 def pytest_sessionfinish(session, exitstatus):
