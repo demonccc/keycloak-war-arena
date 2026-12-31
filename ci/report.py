@@ -2,6 +2,9 @@
 import html
 import json
 import os
+import re
+
+import requests
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -43,6 +46,35 @@ def summarize_tests(tests):
     return result, " · ".join(notes)
 
 
+def lookup_severity(suite_ids, custom):
+    ratings = {name: {"value": value, "source": "YAML"} for name, value in custom.items()}
+    ids = sorted(name for name in suite_ids if re.fullmatch(r"CVE-\d{4}-\d{4,}", name))
+    url = "https://access.redhat.com/hydra/rest/securitydata/cve.json"
+    with requests.Session() as client:
+        for offset in range(0, len(ids), 50):
+            batch = ids[offset:offset + 50]
+            for name in batch:
+                ratings[name] = {"value": None, "source": "Red Hat", "reason": "Sin clasificación publicada"}
+            try:
+                response = client.get(url, params={"ids": ",".join(batch), "per_page": len(batch)},
+                                      timeout=(5, 15))
+                response.raise_for_status()
+                entries = response.json()
+                if not isinstance(entries, list):
+                    raise ValueError("Unexpected CVE list")
+                for row in entries:
+                    if not isinstance(row, dict):
+                        continue
+                    name = row.get("CVE")
+                    level = str(row.get("severity", "")).capitalize()
+                    if name in batch and level in ("Low", "Moderate", "Important", "Critical"):
+                        ratings[name] = {"value": level, "source": "Red Hat"}
+            except (requests.RequestException, ValueError) as exc:
+                for name in batch:
+                    ratings[name]["reason"] = f"Consulta no disponible ({type(exc).__name__})"
+    return ratings
+
+
 def publish(directory):
     directory.mkdir(parents=True, exist_ok=True)
     source = directory / "records.json"
@@ -63,8 +95,10 @@ def publish(directory):
         if target.get("build_result"):
             lines.append(f"Build: {target['build_result']}")
     lines.extend(["", "Trivy: ✅ sin hallazgo en el escaneo · ❌ reportado · — no aplica · ⚠️ sin resultado.",
-                  "", "| CVE | Tipo de test | Resultado del test | Trivy | Observación |",
-                  "|---|---|:---:|:---:|---|"])
+                  "", "| CVE / Test | Severidad | Tipo de test | Resultado del test | Trivy | Observación |",
+                  "|---|---|---|:---:|:---:|---|"])
+    ratings = lookup_severity({name for _, name in groups}, data.get("custom_severity", {}))
+    (directory / "severity.json").write_text(json.dumps(ratings, ensure_ascii=False, indent=2))
     details = []
     suite_types = {}
     modes = {"image": "Imagen", "source": "Código", "runtime": "Runtime"}
@@ -80,7 +114,9 @@ def publish(directory):
         kind = modes.get(primary[0]["execution"], "Sin definir") if primary else "Sin definir"
         suite_types[key] = kind
         result, note = summarize_tests(primary)
-        lines.append(f"| {cve} | {kind} | {result} | {badge} | {note} |")
+        rating = ratings.get(cve, {})
+        severity = rating.get("value") or rating.get("reason", "Sin dato")
+        lines.append(f"| {cve} | {severity} | {kind} | {result} | {badge} | {note} |")
         details.extend([f"\n### {cve}", ""])
         if scanner:
             details.append(f"- Trivy {badge} · {html.escape(scanner['message'][:500])}")
@@ -120,6 +156,8 @@ def publish(directory):
             result["labels"] = [label for label in labels if label["name"] not in ("suite", "parentSuite")]
             result["labels"].append({"name": "suite", "value": f"{key[1]} · {suite_types[key]}"})
             result["labels"] = [label for label in result["labels"] if label["name"] != "arenaVariant"]
+            if ratings.get(key[1], {}).get("value"):
+                result["labels"].append({"name": "tag", "value": "Severidad: " + ratings[key[1]]["value"]})
             result["parameters"] = [p for p in result.get("parameters", []) if p["name"] != "variant"]
             result["name"] = result["name"].removesuffix(f"[{key[0]}]")
             path.write_text(json.dumps(result))

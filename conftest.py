@@ -77,13 +77,23 @@ def pytest_configure(config):
     config.arena_manifest_checks = {}
     config.arena_maven = {}
     config.arena_partial = set()
+    config.arena_custom_severity = {}
     config.arena_environments = {}
     config.arena_execution = {}
     config.arena_expectations = {}
     for cve in selected:
         path = catalog[cve]
         spec = yaml.safe_load(path.read_text())
-        expected = spec.get("expected_final") if isinstance(spec, dict) else None
+        if not isinstance(spec, dict):
+            raise pytest.UsageError(f"{path}: expected a YAML mapping")
+        if not re.fullmatch(r"CVE-\d{4}-\d{4,}", cve):
+            rating = str(spec.get("severity", "")).strip().lower()
+            levels = {"low": "Low", "moderate": "Moderate", "medium": "Moderate",
+                      "important": "Important", "high": "Important", "critical": "Critical"}
+            if rating not in levels:
+                raise pytest.UsageError(f"{path}: custom suites require severity: low, moderate, important, or critical")
+            config.arena_custom_severity[cve] = levels[rating]
+        expected = spec.get("expected_final")
         if spec.get("coverage") == "partial":
             config.arena_partial.add(cve)
         pending = spec.get("coverage") == "pending"
@@ -416,6 +426,7 @@ def pytest_sessionfinish(session, exitstatus):
         records = list(getattr(session.config, "arena_items", {}).values())
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_text(json.dumps({"pytest_exit": int(exitstatus), "tests": records,
+                                         "custom_severity": getattr(session.config, "arena_custom_severity", {}),
                                          "environments": getattr(session.config, "arena_environments", {}),
                                          "targets": {name: {key: spec[key] for key in
                                              ("repository", "ref", "default_ref", "commit", "image", "ignored_image", "build_result")

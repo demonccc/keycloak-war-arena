@@ -51,3 +51,7 @@ Source and image inspections do not request a runtime setup. Image inspections c
 All checks passing yields PASS. An assertion finding yields FAIL. A skipped check yields INCONCLUSIVE unless another check failed. Test failures, test setup errors, and failed image builds are reported as results and allow the job to finish successfully. Incomplete collection, runner failures, and failures producing or uploading evidence can still fail the job.
 
 The Admin API runtime suite checks the built-in administrative client and its authorized read. Its manifest declares partial coverage because this confirms the normal client contract only.
+
+### Severity
+
+For CVE manifests, the report looks up Red Hat's general CVE severity in batches after pytest finishes. For custom manifests, set `severity: important` in the YAML. Accepted levels are low, moderate, important and critical (medium and high are accepted as aliases). The summary shows missing ratings and lookup failures explicitly. The artifact includes the severity source and value in `severity.json`.
